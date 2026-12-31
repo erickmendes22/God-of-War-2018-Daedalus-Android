@@ -245,8 +245,6 @@ final class SettingsDialog {
             quality.update();
         };
         res.onSelect.run();
-        options.group("ZeroFG","gow2018_zerofg",new String[]{"Off","2×","3×","4×"},
-                      new String[]{"1","2","3","4"},0);
         options.group("FPS limit","fps_limit",FPS_NAMES,FPS_VALUES,1);
         options.group("Show FPS","show_fps",new String[]{"Off","On"},new String[]{"0","1"},0);
         options.group("Shadows","gow2018_shadows",new String[]{"All shadows","Sun only","Off"},

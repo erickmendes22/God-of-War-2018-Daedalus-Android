@@ -103,7 +103,7 @@ public final class GameActivity extends Activity {
         void resetLayout(){if(old)classic.resetLayout();else action.resetLayout();}
     }
     private NordicHud performance;
-    private LinearLayout mainMenu, controlsPage, diagnosticPage, sessionPage, hudRow;
+    private LinearLayout mainMenu, controlsPage, diagnosticPage, sessionPage, hudRow, fgRow;
     private android.widget.ScrollView drawerScroll;
 
     private LinearLayout subPage(String title){
@@ -132,6 +132,28 @@ public final class GameActivity extends Activity {
         int mode=!"1".equals(setting("show_fps"))?3:"full".equals(type)?1:"fps".equals(type)?2:0;
         performance.configure(mode,setting("overlay_corner"),setting("overlay_scale"));
         setDetail(hudRow,new String[]{"Compact","Full","FPS only","Off"}[mode]);
+    }
+    private String[] fgLabels() {
+        return new String[]{UiText.get(this,"Off"),"2×","3×","4×"};
+    }
+    private int fgIndex() {
+        String value=setting("gow2018_zerofg");
+        return "4".equals(value)?3:"3".equals(value)?2:"2".equals(value)?1:0;
+    }
+    private void selectFg() {
+        String[] labels=fgLabels();
+        NordicPanel.choose(this,"ZeroFG",labels,fgIndex(),index->{
+            Map<String,String> changes=new java.util.HashMap<>();
+            changes.put("gow2018_zerofg",String.valueOf(index+1));
+            if (!com.gow3.android.data.Gow3Ini.INSTANCE.write(new File(BASE,"gow3.ini"),changes)) {
+                android.widget.Toast.makeText(this,UiText.get(this,"The settings could not be saved."),1).show();
+                return;
+            }
+            setDetail(fgRow,labels[index]);
+            WindowManager.LayoutParams attrs=getWindow().getAttributes();
+            attrs.preferredRefreshRate=index==0?0:zeroFgRefresh();
+            getWindow().setAttributes(attrs);
+        });
     }
     private void selectHud(){
         String[] labels={"Compact","Full","FPS only","Off"};
@@ -382,6 +404,8 @@ public final class GameActivity extends Activity {
          */
         resume.setBackgroundColor(0xff214454);
         section("Display and controls");
+        if (bionicRuntime() && !precompileOnly)
+            fgRow=menuItem("ic_frames","ZeroFG",fgLabels()[fgIndex()],this::selectFg);
         graphicsItem=menuItem("ic_tune","Graphics settings","",() -> {
             new SettingsDialog(this,new File(BASE,"gow3.ini"),this::restartGame).show();
         });
@@ -676,7 +700,7 @@ public final class GameActivity extends Activity {
             env.put("PATH","/system/bin"); env.put("TMPDIR",BASE+"/tmp"); env.put("XDG_RUNTIME_DIR",BASE+"/tmp");
             env.put("LD_LIBRARY_PATH",BASE+"/arm64/lib:"+BASE+"/arm64/python/lib");
             env.put("GOW3_PRESENT_SOCKET",BASE+"/present.sock");
-            if (isZeroFgEnabled()) env.put("GOW_ZERO_FG_HZ",String.valueOf(zeroFgRefresh()));
+            env.put("GOW_ZERO_FG_HZ",String.valueOf(zeroFgRefresh()));
             env.put("GOW3_DISPLAY_HZ",String.valueOf(Math.round(getWindowManager().getDefaultDisplay().getRefreshRate())));
             return b.start();
         }

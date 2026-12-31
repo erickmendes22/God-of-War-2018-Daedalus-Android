@@ -4,6 +4,7 @@
 #include <chrono>
 #include <thread>
 #include "gow211_pacing.h"
+#include "gow242_live_fg.h"
 #include <memory>
 #include <cstdio>
 
@@ -97,6 +98,7 @@ struct ZeroFrameGenerator {
 
     void Select(Scheduler& queue, unsigned requested) {
         if (requested < 1 || requested > 4 || requested == factor) return;
+        generated = real_count = 0;
         factor = requested;
         start = history.sequence = 0;
         if ((failed || factor == 1) && engine) {

@@ -310,16 +310,29 @@ index 33583fc..bb8a531 100644
  #ifdef MemoryBarrier
  #undef MemoryBarrier // gow3: winnt.h macro (through fmt), clashes with vk::MemoryBarrier
  #endif
-@@ -991,6 +992,89 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
+@@ -815,6 +816,16 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
+     // Recreate the swapchain if the window was resized.
++    static LiveFg242 live242;
++    const unsigned requested208 = live242.Read();
++    if (requested208 == 1 && zero208) {
++        zero208->Select(present_scheduler, 1);
++        zero208.reset();
++        swapchain.Interpolate208(false);
++    }
++    // Resize only the Android display queue, before acquiring any buffer.
++    if (swapchain.ResizeFg242(requested208))
++        swapchain.Recreate(window.GetWidth(), window.GetHeight());
+     swapchain.UpdateVsync();
+     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
+         swapchain.Recreate(window.GetWidth(), window.GetHeight());
+     }
+
+@@ -991,6 +1002,85 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
          }
      }
 
 +    // The original frame alone signals present_done or the R156 recycle tick.
 +    // Do not retain an AHB as history. It belongs to SurfaceControl after Present.
-+    static const unsigned requested208 = [] {
-+        const char* s = std::getenv("GOW208_ZEROFG");
-+        return s && s[0] >= '2' && s[0] <= '4' && !s[1] ? unsigned(s[0]-'0') : 1u;
-+    }();
 +    if (requested208 > 1) {
 +        if (!zero208) zero208 = std::make_unique<ZeroFrameGenerator>(instance);
 +        auto& fg = *zero208;
@@ -967,10 +980,17 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h b/gpu/sha
 index c16fd00..0d0305c 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
-@@ -78,6 +78,11 @@ public:
+@@ -78,6 +78,18 @@ public:
      bool HasHDR() const { return false; }
      void SetHDR(bool) {}
      void UpdateVsync();
++    bool ResizeFg242(unsigned factor) {
++        if (std::getenv("GOW3_PRESENT_BUFFERS")) return false;
++        const u32 count = factor + 2;
++        if (image_count == count) return false;
++        image_count = count;
++        return true;
++    }
 +    void Interpolate208(bool on) {
 +        if (on != interpolate208) { interpolate208 = on; UpdateVsync(); }
 +    }
