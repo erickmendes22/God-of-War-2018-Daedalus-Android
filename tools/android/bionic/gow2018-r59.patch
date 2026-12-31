@@ -533,7 +533,7 @@
 +        Gow59V::note(vk::Device(instance.GetDevice()), module, program->info.pgm_hash, spv);
          it_pgm.value() = std::move(program);
      } else {
-         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
+         const auto& slots = it_pgm.value()->modules;
 @@ -886,6 +889,7 @@
              module = it->module;
          } else {

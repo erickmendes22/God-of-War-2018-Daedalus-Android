@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <fstream>
 #include <map>
+#include "common/hash.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -652,6 +653,8 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
 
     spec.Deserialize(ar);
     info.Deserialize(ar);
+    if (perm_idx > 65535 || HashCombine(u64(info.pgm_hash), u64(perm_idx)) != expected)
+        return false;
 
     // Motion vertex shaders embed session-local buffer device addresses. They must be
     // recompiled for the current allocation, never loaded from a previous process.
@@ -858,19 +861,11 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
         module = CompileSPV(spv, instance.GetDevice());
         it_pgm.value() = std::move(program);
     } else {
-        const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
-        if (it != it_pgm.value()->modules.end()) {
-            // A matching permutation is valid only at its original index. A different index means
-            // the store holds entries from more than one cache generation, so this pipeline is
-            // left to compile at runtime.
-            const auto idx = std::distance(it_pgm.value()->modules.begin(), it);
-            if (perm_idx != idx) {
-                LOG_WARNING(Render_Vulkan,
-                            "Cached permutation {} of {}_{:x} conflicts with index {}, skipping "
-                            "preload",
-                            perm_idx, program->info.hw_stage, program->info.pgm_hash, idx);
-                return false;
-            }
+        const auto& slots = it_pgm.value()->modules;
+        // Equal specializations at other indices can own distinct SPIR-V blobs.
+        if (perm_idx < slots.size() && slots[perm_idx].module) {
+            const auto it = slots.begin() + perm_idx;
+            if (!(it->spec == spec)) return false;
             module = it->module;
         } else {
             module = CompileSPV(spv, instance.GetDevice());
@@ -1234,16 +1229,11 @@ bool PipelineCache::MergeWarmStage(WarmStage& stage) {
     if (program.pending) {
         return false; // the game is compiling a permutation that takes the next index
     }
-    const auto it = std::ranges::find(program.modules, stage.spec, &Program::Module::spec);
-    if (it != program.modules.end()) {
-        if (size_t(std::distance(program.modules.begin(), it)) != stage.perm_idx) {
-            return false;
-        }
-        stage.result = it->module;
+    if (stage.perm_idx < program.modules.size() && program.modules[stage.perm_idx].module) {
+        const auto& slot = program.modules[stage.perm_idx];
+        if (!(slot.spec == stage.spec)) return false;
+        stage.result = slot.module;
     } else {
-        if (stage.perm_idx < program.modules.size() && program.modules[stage.perm_idx].module) {
-            return false;
-        }
         stage.spec.info = &program.info;
         program.InsertPermut(stage.module, std::move(stage.spec), stage.perm_idx);
         stage.module_kept = true;
