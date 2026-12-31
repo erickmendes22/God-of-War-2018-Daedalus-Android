@@ -1,0 +1,58 @@
+#include "gow250_lookup.h"
+struct Module { bool module; Spec spec; };
+struct Program { vector<Module> modules; size_t last_used=0; };
+template<bool fast>
+__attribute__((noinline)) uint64_t replay(int n,int repeat, int buffers, int mode) {
+    Info info{};
+    info.sw_stage=SwStage::Vertex;
+    info.buffers.resize(buffers);
+    for(auto& d:info.buffers)d.s.x=7;
+    RuntimeInfo rt{};
+    Program p;
+    for(unsigned start:{3,5})p.modules.push_back({true,Spec(info,rt,{},start)});
+    if(mode==2)p.modules.push_back(p.modules[1]);
+    unsigned cooldown=0,misses=0;
+    uint64_t sum=0;
+    for(int i=0;i<n;i++) {
+        unsigned start=3+2*((i/repeat)&1);
+        if(mode==1)info.buffers[0].s.x=i%3?7:0;
+        if(mode==2)p.modules[1].module=false;
+        auto match=[&](const Spec& s){return s.MatchesBound120(info,rt,start,{});};
+        bool hit=false;
+        if(cooldown)--cooldown;
+        else{
+            auto& last=p.modules[p.last_used];
+            hit=(last.module&&match(last.spec)) || (fast && Gow250::Alternate(p,start,match));
+            if(hit)misses=0;
+            else if(++misses==2){misses=0;cooldown=16;}
+        }
+        if(!hit){
+            Spec s(info,rt,{},start);
+            if(!(p.modules[p.last_used].spec==s)){
+                auto it=ranges::find(p.modules,s,&Module::spec);
+                if(it==p.modules.end()){sum=31*sum+99;continue;}
+                p.last_used=it-p.modules.begin();
+            }
+        }
+        sum=31*sum+p.last_used;
+        asm volatile(""::"r"(&info):"memory");
+    }
+    return sum;
+}
+int main(){
+    for(int m=0;m<=2;m++)for(int b:{1,8,16}) for(int r:{1,3,11})
+        assert(replay<true>(10000,r,b,m)==replay<false>(10000,r,b,m));
+    int n;
+    while(cin>>n)for(int r:{1,8,100000000}){
+        for(int j=0;j<17;j++){
+            double t[2];uint64_t s[2];
+            for(int a:{j%2,1-j%2}){
+                auto c=clock();
+                s[a]=a?replay<true>(n*64,r,8,0):replay<false>(n*64,r,8,0);
+                t[a]=(clock()-c)*1000./CLOCKS_PER_SEC/64;
+            }
+            assert(s[0]==s[1]);
+            cout<<n<<" "<<r<<" "<<t[0]<<" "<<t[1]<<"\n";
+        }
+    }
+}

@@ -6,6 +6,9 @@
 #include "video_core/gow_graphics_log.h"
 #include "common/assert.h"
 #include "common/spin_lock.h"
+#ifdef __ANDROID__
+#include "common/page_lock.h"
+#endif
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/error.h"
@@ -248,7 +251,9 @@ struct PageManager::Impl {
 #else
     std::array<PageState, NUM_ADDRESS_PAGES> cached_pages{};
 #endif
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#if defined(__ANDROID__)
+    using LockType = Common::PageLock;
+#elif defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
     using LockType = Common::AdaptiveMutex;
 #else
     using LockType = Common::SpinLock;

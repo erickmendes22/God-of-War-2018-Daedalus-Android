@@ -13,6 +13,9 @@
 #include "core/emulator_settings.h"
 
 #include "common/spin_lock.h"
+#ifdef __ANDROID__
+#include "common/page_lock.h"
+#endif
 #ifdef __unix__
 #include "common/adaptive_mutex.h"
 #else
@@ -26,7 +29,9 @@
 
 namespace VideoCore {
 
-#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+#if defined(__ANDROID__)
+using LockType = Common::PageLock;
+#elif defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
 using LockType = Common::AdaptiveMutex;
 #else
 using LockType = Common::SpinLock;

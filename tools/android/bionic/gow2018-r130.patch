@@ -676,18 +676,24 @@ index 4116025d..5514fc26 100644
          }
          return true;
      };
-@@ -1518,13 +1557,21 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage
+@@ -1518,13 +1557,26 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage
      static const bool direct120 = std::getenv("GOW2018_REQUIRE_PIPELINES") &&
                                    !std::getenv("GOW120_FULL_LOOKUP");
      if (direct120 && !compile_async && program->last_used < program->modules.size() &&
 -        (info.sw_stage == Shader::SwStage::Fragment || info.sw_stage == Shader::SwStage::Compute)) {
 +        (info.sw_stage == Shader::SwStage::Fragment || info.sw_stage == Shader::SwStage::Compute ||
 +         info.sw_stage == Shader::SwStage::Vertex)) {
-         const auto& last = program->modules[program->last_used];
+-        const auto& last = program->modules[program->last_used];
++        const auto& previous = program->modules[program->last_used];
          if (program->direct_cooldown) {
              --program->direct_cooldown;
 -        } else if (last.module && last.spec.MatchesBound120(info, runtime_info, binding)) {
-+        } else if (last.module && last.spec.MatchesBound120(info, runtime_info, binding, profile)) {
++        } else if ((previous.module && previous.spec.MatchesBound120(info, runtime_info, binding, profile)) ||
++                   (info.sw_stage == Shader::SwStage::Vertex &&
++                    Gow250::Alternate(*program, binding, [&](const auto& spec) {
++                       return spec.MatchesBound120(info, runtime_info, binding, profile);
++                    }))) {
++            const auto& last = program->modules[program->last_used];
              program->direct_misses = 0;
              info.AddBindings(binding);
 +            if (hw_stage == HwStage::Vertex && sw_stage == SwStage::Vertex &&

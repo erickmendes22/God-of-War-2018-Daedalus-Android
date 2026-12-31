@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include "gow250_lookup.h"
 #include <mutex>
 #include <ranges>
 #include <string>
