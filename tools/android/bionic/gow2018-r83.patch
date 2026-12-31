@@ -18,13 +18,14 @@
              } else {
                  std::this_thread::yield();
              }
-@@ -138,6 +148,7 @@
+@@ -138,7 +148,8 @@
  
      /// Statistics (stage A): packets, drains that had to wait, cycles waited, cycles stage B
      /// spent running packets.
 +    u64 parked = 0;
      u64 packets = 0, drains = 0, drain_cycles = 0;
-     std::atomic<u64> busy_cycles{0};
+     // DrawRec writes this once per burst. Keep it off the producer counters' cache line.
+     alignas(128) std::atomic<u64> busy_cycles{0};
  
 @@ -153,7 +164,10 @@
      }
@@ -67,7 +68,7 @@
              consumed.store(at, std::memory_order_release);
          }
 @@ -213,6 +235,9 @@
-     Handler handler;
+     alignas(128) Handler handler;
      void* context;
      std::unique_ptr<u8[]> ring;
 +    static constexpr u32 DrainMarker = ~u32{0};

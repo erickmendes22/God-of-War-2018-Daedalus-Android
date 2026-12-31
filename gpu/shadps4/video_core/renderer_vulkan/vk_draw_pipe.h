@@ -149,7 +149,8 @@ public:
     /// Statistics (stage A): packets, drains that had to wait, cycles waited, cycles stage B
     /// spent running packets.
     u64 packets = 0, drains = 0, drain_cycles = 0;
-    std::atomic<u64> busy_cycles{0};
+    // DrawRec writes this once per burst. Keep it off the producer counters' cache line.
+    alignas(128) std::atomic<u64> busy_cycles{0};
 
 private:
     struct Header {
@@ -220,7 +221,7 @@ private:
     }
 
     static inline thread_local bool on_stage_b = false;
-    Handler handler;
+    alignas(128) Handler handler;
     void* context;
     std::unique_ptr<u8[]> ring;
     u64 head = 0; ///< stage A's write position
