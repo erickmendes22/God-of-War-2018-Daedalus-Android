@@ -1,0 +1,289 @@
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_draw_pipe.h
+@@ -162,6 +162,14 @@
+         return release ? (shorter ? 6u : 18u) : (shorter ? 2u : RegisterSpinUs139);
+     }
+
++    // Stage A only. Preserve short tail latency and all completion checks.
++    unsigned ReleaseBudget252(unsigned remaining) const {
++        static const bool enabled = !std::getenv("GOW252_LEGACY_RELEASE");
++        if (!enabled || remaining <= 1) return remaining;
++        const auto tail = consumed.load(std::memory_order_acquire);
++        return tail < last_packet144 && head - tail >= 32768 ? 1u : remaining;
++    }
++
+     /// Stage A: waits until stage B has run every committed packet.
+     void Drain(u32 reason = ReasonRasterizer, bool indirect = false, unsigned budget_us = 0) {
+         if (consumed.load(std::memory_order_acquire) == head) {
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -846,6 +846,17 @@
+     }
+     // Binding flags are zero for every slot in this layout. No immutable samplers.
+     joins208 = Gow208::Joins(push_layout61);
++    // Only ordinary, scalar, read-only images. Other layouts keep the generic writer.
++    if (plan252.init(push_layout61)) {
++        for (const auto* stage : stages) {
++            if (!stage) continue;
++            for (const auto& image : stage->images) {
++                if (image.is_written || image.table.count ||
++                    image.mip_fallback_mode != Shader::MipStorageFallbackMode::None)
++                    plan252.count = 0;
++            }
++        }
++    }
+     const auto flags = uses_push_descriptors
+                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+                            : vk::DescriptorSetLayoutCreateFlagBits{};
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.cpp
+@@ -29,7 +29,9 @@
+
+
+ void Pipeline::BindResources(DescriptorWrites& set_writes,
+-                             const Shader::PushData& push_data) const {
++                             const Shader::PushData& push_data, bool direct252,
++                             std::span<const vk::DescriptorBufferInfo> buffers252,
++                             std::span<const vk::DescriptorImageInfo> images252) const {
+     const auto bind_point =
+         IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
+     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
+@@ -73,6 +75,47 @@
+         const char* off=std::getenv("GOW61_DISABLE_DESC");
+         return !off || off[0]!='1';
+     }();
++    const auto note252 = [](size_t num, const Desc61::Delta& delta61, unsigned omitted61, bool empty) {
++        static thread_local uint64_t calls=0,partial=0,fullskip=0,omitted=0,writes=0,possible=0,cache_words_saved=0;
++        ++calls;writes+=num;possible+=delta61.omitted;
++        omitted+=omitted61;partial+=omitted61 && !empty;cache_words_saved+=delta61.saved_words;
++        fullskip+=omitted61 && empty;
++        if(calls%32768==0)
++            std::fprintf(stderr,"GOW61_DESC calls=%llu writes=%llu possible=%llu omitted=%llu partial=%llu fullskip=%llu cacheWordsSaved=%llu\n",
++                (unsigned long long)calls,(unsigned long long)writes,(unsigned long long)possible,
++                (unsigned long long)omitted,(unsigned long long)partial,(unsigned long long)fullskip,
++                (unsigned long long)cache_words_saved);
++    };
++    if (direct252) {
++        using W = vk::WriteDescriptorSet;
++        const Gow252::Sources<W, decltype(defs), decltype(buffers252), decltype(images252)>
++            src{plan252, defs, buffers252, images252};
++        ASSERT(buffers252.size() == size_t(std::popcount(plan252.buffers)) &&
++               buffers252.size() + images252.size() == defs.size());
++        if (enable61 && scheduler.CanRepeatDesc59() && scheduler.IsRecordingDeferred() &&
++            (!GpuProfiler::Get() || !GpuProfiler::Get()->Sampling()) &&
++            dc61.begin(defs, true) && (!dc61.compatible || dc61.scalar208)) {
++            const auto delta = dc61.compatible ? src.update<true>(dc61) : src.update<false>(dc61);
++            if (!delta.mask) {
++                note252(defs.size(),delta,delta.omitted,true);
++                return;
++            }
++            const auto packet = src.pack(delta.mask, joins208, [&](size_t bytes, size_t align) {
++                return scheduler.AllocatePacket125(bytes, align);
++            });
++            if (!packet.empty()) {
++                note252(defs.size(),delta,delta.omitted,false);
++                scheduler.Record([bind_point, layout, packet](vk::CommandBuffer cmd) {
++                    cmd.pushDescriptorSetKHR(bind_point, layout, 0, packet);
++                });
++                return;
++            }
++            // Cache has advanced, but nothing was emitted. Force a full replay.
++            dc61.clear();
++        }
++        set_writes.resize(defs.size());
++        for (unsigned i=0; i<defs.size(); ++i) set_writes[i]=src.at(i);
++    }
+     bool eligible61=dc61.begin(defs,enable61 && uses_push_descriptors && !IsCompute() &&
+         scheduler.CanRepeatDesc59() && set_writes.size()==defs.size());
+     Desc61::Delta delta61{};
+@@ -160,17 +203,7 @@
+         omitted61=delta61.omitted;
+         active_writes={set_writes.data(),kept};
+     }
+-    if (!IsCompute()) {
+-        static thread_local uint64_t calls=0,partial=0,fullskip=0,omitted=0,writes=0,possible=0,cache_words_saved=0;
+-        ++calls;writes+=set_writes.size();possible+=delta61.omitted;
+-        omitted+=omitted61;partial+=omitted61 && !active_writes.empty();cache_words_saved+=delta61.saved_words;
+-        fullskip+=omitted61 && active_writes.empty();
+-        if(calls%32768==0)
+-            std::fprintf(stderr,"GOW61_DESC calls=%llu writes=%llu possible=%llu omitted=%llu partial=%llu fullskip=%llu cacheWordsSaved=%llu\n",
+-                (unsigned long long)calls,(unsigned long long)writes,(unsigned long long)possible,
+-                (unsigned long long)omitted,(unsigned long long)partial,(unsigned long long)fullskip,
+-                (unsigned long long)cache_words_saved);
+-    }
++    if (!IsCompute()) note252(set_writes.size(),delta61,omitted61,active_writes.empty());
+     if(omitted61 && active_writes.empty())return;
+
+     // Bind descriptor set.
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_common.h
+@@ -10,6 +10,7 @@
+
+ #include <boost/container/small_vector.hpp>
+ #include <vector>
++#include "gow252_direct.h"
+ #include <future>
+ #include <atomic>
+ #include <chrono>
+@@ -65,7 +66,10 @@
+     }
+
+     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
+-    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
++    void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data, bool direct252,
++                  std::span<const vk::DescriptorBufferInfo> buffers252,
++                  std::span<const vk::DescriptorImageInfo> images252) const;
++    bool Direct252() const { return plan252.count != 0; }
+
+ protected:
+     [[nodiscard]] std::string GetDebugString() const;
+@@ -94,6 +98,7 @@
+     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
+     std::vector<Binding61> push_layout61;
+     u64 joins208{};
++    Gow252::Plan plan252{};
+     bool uses_push_descriptors{};
+     bool is_compute;
+ };
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -888,7 +888,10 @@
+                             reason == static_cast<u32>(AmdGpu::PM4ItOpcode::WaitRegMem) ? DrawPipe::Budget140(false, short_reg) : 0u;
+     const unsigned used = spent156;
+     spent156 = 0;
+-    draw_pipe->Drain(reason, indirect, budget > used ? budget-used : budget);
++    const auto remaining252 = budget > used ? budget-used : budget;
++    const bool release252 = reason == static_cast<u32>(AmdGpu::PM4ItOpcode::ReleaseMem);
++    draw_pipe->Drain(reason, indirect,
++        release252 ? draw_pipe->ReleaseBudget252(remaining252) : remaining252);
+     RetireWrites132(committed);
+     if (const u64 waited = draw_pipe->drain_cycles - before; stats && waited) {
+         if (reason == static_cast<u32>(AmdGpu::PM4ItOpcode::ReleaseMem))
+@@ -1834,7 +1837,8 @@
+     scheduler.BeginRendering(state);
+     // R60: BeginRendering may invalidate R59F's descriptor/push cache.
+     // Bind after that transition so the first draw seeds the correct scope.
+-    pipeline->BindResources(set_writes, push_data);
++    pipeline->BindResources(set_writes, push_data, direct252,
++        {buffer_infos.data(), buffer_infos.size()}, {image_infos.data(), image_infos.size()});
+
+     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
+     const auto& fetch_shader = pipeline->GetFetchShader();
+@@ -2148,7 +2152,8 @@
+     scheduler.BeginRendering(state);
+     // R60: BeginRendering may invalidate R59F's descriptor/push cache.
+     // Bind after that transition so the first draw seeds the correct scope.
+-    pipeline->BindResources(set_writes, push_data);
++    pipeline->BindResources(set_writes, push_data, direct252,
++        {buffer_infos.data(), buffer_infos.size()}, {image_infos.data(), image_infos.size()});
+
+     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                  : sizeof(VkDrawIndirectCommand)));
+@@ -2381,7 +2386,8 @@
+         }
+     }
+
+-    pipeline->BindResources(set_writes, push_data);
++    pipeline->BindResources(set_writes, push_data, direct252,
++        {buffer_infos.data(), buffer_infos.size()}, {image_infos.data(), image_infos.size()});
+     if (cs.pgm_hash == 0x2b5ba6df && !pred.predicated) {
+         static thread_local unsigned resolve112[2]{};
+         const bool spatial=pipeline->Spatial111();
+@@ -2499,7 +2505,8 @@
+             return fmt::format("dispatch indirect cs {:016x}", info.pgm_hash);
+         });
+     }
+-    pipeline->BindResources(set_writes, push_data);
++    pipeline->BindResources(set_writes, push_data, direct252,
++        {buffer_infos.data(), buffer_infos.size()}, {image_infos.data(), image_infos.size()});
+
+     const auto ticket167=pipeline->Pending167(scheduler.IsRecordingDeferred() &&
+         !FrameCapture::Active() && !probe17.trace && !GpuProfiler::Detail());
+@@ -2755,14 +2762,17 @@
+                    ? 0
+                    : static_cast<const GraphicsPipeline*>(pipeline)->UniformBufferMask(stage.sw_stage);
+     };
++    direct252 = false;
+     if (!HelperEligible(pipeline)) {
++        static const bool enabled252 = !std::getenv("GOW252_LEGACY_WRITES");
++        direct252 = enabled252 && pipeline->Direct252() && scheduler.IsRecordingDeferred();
+         ++helper_serial;
+         for (const auto* stage : pipeline->GetStages()) {
+             if (!stage) {
+                 continue;
+             }
+             required208 += stage->buffers.size() + stage->images.size() + stage->samplers.size();
+-            if (required208 > set_writes.size()) set_writes.resize(required208);
++            if (!direct252 && required208 > set_writes.size()) set_writes.resize(required208);
+             stage->PushUd(binding, push_data);
+             const PreparedStage* prepared = FindPreparedStage(*stage);
+             BindBuffers(*stage, prepared, uniform_mask(*stage), binding, push_data, set_write_index);
+@@ -2832,7 +2842,7 @@
+         }
+     }
+
+-    if (required208 < set_writes.size()) set_writes.resize(required208);
++    if (!direct252 && required208 < set_writes.size()) set_writes.resize(required208);
+     if (uses_dma) {
+         buffer_cache.SynchronizeDmaBuffers();
+         fault_process_pending = true;
+@@ -3511,6 +3521,12 @@
+             }
+         }
+
++        if (direct252) {
++            ++binding.unified;
++            ++binding.buffer;
++            ++write_index;
++            continue;
++        }
+         auto& set_write = set_writes[write_index++];
+         set_write.dstSet = VK_NULL_HANDLE;
+         set_write.dstBinding = binding.unified++;
+@@ -3580,6 +3596,12 @@
+     std::array<AmdGpu::Image, TextureSet::MaxImages> snapshot208;
+     if (!on_helper && BindTexturesFromSet(stage, prepared, first_image_idx, barrier, set_slot,
+                                           snapshot208.data())) {
++        if (direct252) {
++            binding.unified += stage.images.size();
++            write_index += stage.images.size();
++            BindSamplers(stage, prepared, binding, write_index);
++            return;
++        }
+         // Descriptor writes: one per image (no mip arrays in a memoized set).
+         for (u32 i = 0; i < stage.images.size(); ++i) {
+             auto& set_write = set_writes[write_index++];
+@@ -3925,6 +3947,12 @@
+         set_slot->key = 0;
+     }
+
++    if (direct252) {
++        binding.unified += stage.images.size();
++        write_index += stage.images.size();
++        BindSamplers(stage, prepared, binding, write_index);
++        return;
++    }
+     u32 image_info_idx = first_image_idx;
+     u32 image_binding_idx = 0;
+     for (u32 array_size : image_descriptor_array_sizes) {
+@@ -3960,6 +3988,11 @@
+             batch210, ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias,
+             stage.sw_stage == Shader::SwStage::Fragment && !sampler.is_depth ? material204 : Gow62::Material::Ordinary);
+         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
++        if (direct252) {
++            ++binding.unified;
++            ++write_index;
++            continue;
++        }
+         auto& set_write = set_writes[write_index++];
+         set_write.dstSet = VK_NULL_HANDLE;
+         set_write.dstBinding = binding.unified++;
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.h
+@@ -410,5 +410,6 @@
+     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
+
+     u32 set_write_index{};
++    bool direct252{};
+     Pipeline::DescriptorWrites set_writes;
+     Shader::PushData push_data;
