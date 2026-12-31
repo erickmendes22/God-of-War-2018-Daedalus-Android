@@ -78,6 +78,8 @@ struct Pressure {
         }
         const auto reserve=m.reserve();
         belowReserve=m.known && m.available<reserve ? std::min(8u,belowReserve+1) : 0;
+        Gow118::coldTextures.store(Compact() && belowReserve==8 && m.available<1024*MiB,
+                                   std::memory_order_relaxed);
         active=m.known && m.available < reserve+(active ? reserve/4 : 0);
         history[cursor]={now,frame};
         cursor=(cursor+1)%12;

@@ -6,6 +6,19 @@
 namespace Gow118 {
 // Advisory pressure only. Reclamation still requires a completed GPU tick.
 inline std::atomic<bool> trim{false};
+inline std::atomic<bool> coldTextures{false};
+
+// Vulkan's heap budget need not reflect Android swapping guest pages.
+// Limit the extra pass to clean sampled BC images with a guest backing.
+template<class Image, class TickFree>
+bool cold238(const Image& image, TickFree free) {
+    return image.info.props.is_block && image.info.guest_address &&
+           image.info.guest_size >= (256u<<10) && image.usage.texture &&
+           !image.usage.storage && !image.usage.render_target &&
+           !image.usage.depth_target && !image.usage.vo_surface &&
+           !image.scene_proxy && !image.binding.is_bound && !image.binding.is_target &&
+           !image.binding.needs_rebind && free(image.tick_accessed_last);
+}
 inline bool enabled() {
     static const bool active = std::getenv("GOW109_SURFACES") &&
                                !std::getenv("GOW118_LEGACY_GC");
@@ -35,6 +48,13 @@ struct Recent {
     std::uint64_t history[65]{};
     std::uint64_t bucket{};
 
+    std::uint64_t lastColdBucket{};
+    std::uint64_t coldCutoff(std::uint64_t tick) {
+        if (bucket < 64 || bucket == lastColdBucket || tick <= 240) return 0;
+        lastColdBucket=bucket;
+        const auto age=history[(bucket-64)%65];
+        return age < tick-240 ? age : tick-240;
+    }
     unsigned quota() const { return used >= 5 ? 0 : 5 - used; }
     void record() { if (used < 5) ++used; }
 

@@ -1863,6 +1863,30 @@ void TextureCache::RunGarbageCollector() {
 
     GarbageCollectImages();
     GarbageCollectSamplers();
+
+    // The normal collector owns all heap-pressure cases. Under system
+    // pressure only, retire at most one unused guest texture per 125 ms.
+    if (total_used_memory >= trigger_gc_memory ||
+        !Gow118::coldTextures.load(std::memory_order_relaxed)) return;
+    const auto cutoff=recent116.coldCutoff(gc_tick);
+    if (!cutoff) return;
+    std::scoped_lock lock{mutex};
+    if (has_pending_readbacks.load(std::memory_order_acquire)) return;
+    unsigned probes=128;
+    lru_cache.ForEachItemBelow(cutoff,[&](ImageId id) {
+        const auto& image=slot_images[id];
+        // Exact equality also excludes dirty, aliased and GPU-written images.
+        if (image.flags!=ImageFlagBits::Registered || image.lru_touched_tick>cutoff ||
+            !Gow118::cold238(image,[&](u64 tick){return scheduler.IsFree(tick);}))
+            return --probes==0;
+        static thread_local u64 count{}, guestBytes{};
+        guestBytes+=image.info.guest_size;
+        FreeImage(id);
+        if ((++count & 31)==1)
+            std::fprintf(stderr,"GOW238 coldTextures=%llu guestKiB=%llu\n",
+                         (unsigned long long)count,(unsigned long long)(guestBytes>>10));
+        return true;
+    });
 }
 
 void TextureCache::TouchImage(const Image& image) {
