@@ -11,7 +11,7 @@ struct Buffer {
 struct Block {Buffer* buffer; Bytes last_used_frame;};
 struct Ring {std::vector<Block> blocks; std::size_t current{};};
 struct Entry {Buffer* buffer; Bytes tick,last_used_frame; bool held;};
-struct Scheduler {bool IsFree(Bytes tick) const {return tick<10;}};
+struct Scheduler {mutable unsigned queries{}; bool IsFree(Bytes tick) const {++queries; return tick<10;}};
 int main() {
     static_assert(Packed(960,540,1,1,1,1,4)==2073600);
     static_assert(Packed(1920,1080,1,2,1,1,4)==16588800);
@@ -87,5 +87,21 @@ int main() {
     p.update({device.total,2048*MiB,true},5250,186);
     lowRam=p.active;
     assert(!p.active && QueueDepth(2)==2 && !collect(200,6000));
+    // Replay an extended 12 GB session near 1.1 GiB available.
+    ring.blocks.assign(10,{&ready,0});
+    ring.current=9;
+    uploads.assign(1,{&ready,1,0,false});
+    for (unsigned i=0;i<8;++i) p.update({device.total,1100*MiB,true},6000+250*i,200+i);
+    Bytes reclaimed=0;
+    for (unsigned i=0;i<12;++i) reclaimed+=collect(220+i,9500+i);
+    assert(reclaimed==(Compact()?32:0)*MiB);
+    if (Compact()) assert(ring.blocks.size()==9 && ring.current==8);
+    uploads.assign(1,{&ready,1,0,false});
+    ring.blocks.resize(8);
+    ring.current=7;
+    scheduler.queries=0;
+    assert(!collect(250,10000) && !scheduler.queries);
+    p.update({},10250,260);
+    assert(!p.belowReserve && !collect(270,13000));
     assert(!Memory{}.defer(200*MiB));
 }

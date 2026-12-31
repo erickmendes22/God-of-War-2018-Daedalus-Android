@@ -77,6 +77,7 @@ struct Pressure {
             below+=m.available<1536*MiB;
         }
         const auto reserve=m.reserve();
+        belowReserve=m.known && m.available<reserve ? std::min(8u,belowReserve+1) : 0;
         active=m.known && m.available < reserve+(active ? reserve/4 : 0);
         history[cursor]={now,frame};
         cursor=(cursor+1)%12;
@@ -84,7 +85,7 @@ struct Pressure {
     }
     // Do not react to one transient sample. Only reduce cold retention
     // after three consecutive readings below 1 GiB, on any GPU.
-    unsigned consecutiveLow{};
+    unsigned consecutiveLow{}, belowReserve{};
     bool sustained() const { return consecutiveLow>=3; }
     bool urgent() const { return active && memory.available < memory.reserve()/2; }
     // Only retry a small release if bookkeeping and destruction were cheap.
@@ -120,12 +121,28 @@ struct Pressure {
         Bytes total=0, largest=0;
         std::size_t chosen=0, entry=0;
         for (auto& ring:rings) total+=ring.blocks.size()*blockSize;
+        // Eight consecutive 250 ms samples below reserve on compact profiles.
+        // Only change idle retention. In-flight uploads keep their full capacity.
+        const bool compactPressure=Compact() && memory.available<memory.reserve();
+        const bool prolonged=compactPressure && belowReserve==8;
+        const Bytes target = sustained() ? (urgent() ? 96 : 128)
+                           : compactPressure ? (urgent() ? 128 : prolonged ? 144 : 192)
+                           : urgent() ? 384 : memory.available < memory.reserve() ? 512 : 640;
+        // Most maintenance frames have nothing to release. Avoid querying
+        // the timeline semaphore for every candidate on those frames.
+        for (const auto& cache:caches) {
+            if (total>target*MiB) break;
+            for (const auto& item:cache) {
+                total+=item.buffer->SizeBytes();
+                if (total>target*MiB) break;
+            }
+        }
+        if (total<=target*MiB) return 0;
         for (std::size_t c=0;c<caches.size();++c) {
             auto& cache=caches[c];
             for (std::size_t i=0;i<cache.size();++i) {
                 const auto& item=cache[i];
                 const auto size=item.buffer->SizeBytes();
-                total+=size;
                 if (size>largest && !item.held && item.last_used_frame<limit &&
                     scheduler.IsFree(item.tick)) {
                     largest=size;
@@ -134,11 +151,6 @@ struct Pressure {
                 }
             }
         }
-        // These are targets for idle retention, never limits on transfers.
-        const bool compactPressure=Compact() && memory.available<memory.reserve();
-        const Bytes target = sustained() ? (urgent() ? 96 : 128) : compactPressure ? (urgent() ? 128 : 192)
-                           : urgent() ? 384 : memory.available < memory.reserve() ? 512 : 640;
-        if (total <= target*MiB) return 0;
         if (largest>=blockSize) {
             auto& cache=caches[chosen];
             cache.erase(cache.begin()+entry);
@@ -147,7 +159,9 @@ struct Pressure {
         for (std::size_t c=0;c<rings.size();++c) {
             auto& ring=rings[c];
             const Bytes floor=Gow118::floor_blocks(c==upload,keep);
-            const Bytes idle=sustained() ? (c==upload ? (urgent()?3:4) : 1) : compactPressure ? (c==upload ? (urgent()?4:8) : 1) : floor;
+            Bytes idle=floor;
+            if (sustained()) idle=c==upload ? (urgent()?3:4) : 1;
+            else if (compactPressure) idle=c==upload ? (urgent()?4:prolonged?6:8) : 1;
             if (ring.blocks.size()<=std::min(idle,floor)) continue;
             for (std::size_t i=ring.blocks.size();i-- > 0;) {
                 const auto& b=ring.blocks[i];
