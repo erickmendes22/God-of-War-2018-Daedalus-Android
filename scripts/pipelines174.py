@@ -34,43 +34,62 @@ def stage_id(seed, perm):
     return (seed ^ (perm + 0x9e3779b9 + (seed << 12) + (seed >> 4))) & ((1 << 64)-1)
 
 
-def index(folder, strict=True):
+def _scan229(folder, strict=True):
     # PipelineKeyVersion 13: stage_hashes starts immediately after version and kind.
     stages = {}
     for p in folder.glob('*.spv'):
         check_cancel()
         if not NAME.fullmatch(p.name):
             continue
-        name, perm = p.stem.split('_')
-        seed, perm = int(name, 16), int(perm)
-        key = stage_id(seed, perm)
-        meta = folder/f'0x{key:016x}.meta'
-        if not meta.is_file() and not strict:
-            continue
-        with meta.open('rb') as f:
-            version, binary, stored, n = struct.unpack('<IIQQ', f.read(24))
-        need(version == 12 and 140 <= binary <= 191 and stored == key and n == perm,
-             'stage metadata')
-        with p.open('rb') as f:
-            need(f.read(4) == b'\x03\x02#\x07' and p.stat().st_size >= 20 and
-                 p.stat().st_size % 4 == 0, 'SPIR-V')
-        need(key not in stages, 'ambiguous stage')
-        stages[key] = seed
+        try:
+            need(not p.is_symlink() and p.is_file(), 'recipe path')
+            name, perm = p.stem.split('_')
+            seed, perm = int(name, 16), int(perm)
+            need(p.name==f"0x{seed:016x}_{perm}.spv","noncanonical stage")
+            key = stage_id(seed, perm)
+            meta = folder/f'0x{key:016x}.meta'
+            if not meta.is_file() and not strict:
+                continue
+            need(not meta.is_symlink() and meta.is_file() and meta.stat().st_size>=10652, "metadata extent")
+            with meta.open('rb') as f:
+                version, binary, stored, n = struct.unpack('<IIQQ', f.read(24))
+            need(version == 12 and 140 <= binary <= 191 and stored == key and n == perm,
+                 'stage metadata')
+            with p.open('rb') as f:
+                need(f.read(4) == b'\x03\x02#\x07' and p.stat().st_size >= 20 and
+                     p.stat().st_size % 4 == 0, 'SPIR-V')
+            need(key not in stages, 'ambiguous stage')
+            stages[key] = seed
+        except (ValueError, struct.error, FileNotFoundError) as exc:
+            if strict:
+                raise
+            print('GOW229 rejected',p.name,exc,file=sys.stderr)
     rows = {}
     for p in sorted(folder.glob('*.key')):
         check_cancel()
         if not NAME.fullmatch(p.name):
             continue
-        with p.open('rb') as f:
-            header = f.read(56)
-        version, compute = struct.unpack_from('<II', header)
-        need(version == 13 and compute == int(p.name.startswith('c_')), 'pipeline ABI')
-        need(p.stat().st_size == 16 if compute else p.stat().st_size >= 1612, 'key size')
-        ids = tuple(i for i in struct.unpack_from('<Q' if compute else '<6Q', header, 8) if i)
-        if not ids or any(i not in stages for i in ids):
-            need(not strict, 'incomplete recipe')
-            continue
-        rows[p.name] = tuple(stages[i] for i in ids)
+        try:
+            need(not p.is_symlink() and p.is_file(), 'recipe path')
+            with p.open('rb') as f:
+                header = f.read(56)
+            version, compute = struct.unpack_from('<II', header)
+            need(version == 13 and compute == int(p.name.startswith('c_')), 'pipeline ABI')
+            need(p.stat().st_size == 16 if compute else p.stat().st_size >= 1612, 'key size')
+            ids = tuple(i for i in struct.unpack_from('<Q' if compute else '<6Q', header, 8) if i)
+            if not ids or any(i not in stages for i in ids):
+                need(not strict, 'incomplete recipe')
+                continue
+            rows[p.name] = tuple(stages[i] for i in ids)
+        except (ValueError, struct.error, FileNotFoundError) as exc:
+            if strict:
+                raise
+            print('GOW229 rejected',p.name,exc,file=sys.stderr)
+    return rows, stages
+
+
+def index(folder, strict=True):
+    rows, _ = _scan229(folder, strict)
     need(rows, 'no complete pipeline')
     return rows
 
@@ -117,6 +136,7 @@ def install(source, storage, title, version):
         need(compatible181(origin,revision,title,version),
              f'game version {origin} {revision} -> {title} {version}')
         total = 0
+        seen = set()
         actual = {}
         need(len(z.infolist()) <= 65536, 'archive entry count')
         for item in z.infolist():
@@ -127,14 +147,30 @@ def install(source, storage, title, version):
                 continue
             need(item.filename == origin+'/'+name and NAME.fullmatch(name), 'unexpected file')
             total += item.file_size
-            need(total <= MAX and 0 < item.file_size <= 16<<20, 'recipe size')
+            need(total <= MAX and item.file_size <= 16<<20, 'recipe size')
             dest = stage/name
-            with z.open(item) as src, dest.open('xb') as out:
-                shutil.copyfileobj(src, out)
+            need(name not in seen, 'duplicate archive entry')
+            seen.add(name)
+            if item.file_size==0 and name!='profile.bin':
+                print('GOW229 empty entry',name,file=sys.stderr)
+                continue
+            try:
+                with z.open(item) as src, dest.open('xb') as out:
+                    shutil.copyfileobj(src, out)
+                if not known:
+                    need(hashes.get(name) == digest(dest), 'checksum')
+            except (ValueError,zipfile.BadZipFile) as exc:
+                dest.unlink(missing_ok=True)
+                print('GOW229 damaged',name,exc,file=sys.stderr)
+                continue
             actual[name] = digest(dest)
-        need(known or hashes == actual, 'checksum')
+        if not known:
+            need(hashes.get('profile.bin') and 'profile.bin' in actual, 'profile checksum')
         key = profile(stage)
-        rows = index(stage)
+        rows = index(stage,False)
+        wanted = sum(k.endswith('.key') for k in (actual if known else hashes))
+        print('GOW229 archive=%d valid=%d pending=%d'%(wanted,len(rows),wanted-len(rows)),file=sys.stderr)
+        retain229(stage,rows)
         root = storage/key
         root.mkdir(exist_ok=True)
         # Keep imports isolated from active and rollback generations until offline preparation.
@@ -159,30 +195,68 @@ def pending(root, title, version):
     return slot/name
 
 
+def dependencies229(folder, rows):
+    names={}
+    for p in files(folder):
+        if p.suffix=='.spv':
+            h,n=p.stem.split('_')
+            key=stage_id(int(h,16),int(n))
+            names[key]=(p.name,f'0x{key:016x}.meta')
+    for name in rows:
+        with (folder/name).open('rb') as stream:
+            ids=struct.unpack_from('<Q' if name.startswith('c_') else '<6Q',stream.read(56),8)
+        yield name,tuple(path for key in ids if key for path in names[key])
+
+
+def retain229(folder,rows):
+    # Only called on an unpublished staging copy.
+    keep={'profile.bin',*rows}
+    for _,deps in dependencies229(folder,rows):
+        keep.update(deps)
+    for p in files(folder):
+        if p.name not in keep:
+            p.unlink()
+
+
 def merge(source, target):
-    # No mutation on conflict. Install dependencies first and publish each key last.
     if not source:
         return
-    paths = sorted(files(source), key=lambda p: p.suffix == '.key')
-    for p in paths:
+    rows=index(source,False)
+    target.mkdir(parents=True,exist_ok=True)
+    checked={}
+    def put(name):
         check_cancel()
-        dst = target/p.name
-        if dst.exists():
-            need(digest(p) == digest(dst), 'conflicting '+p.name)
-    target.mkdir(parents=True, exist_ok=True)
-    for p in paths:
-        check_cancel()
-        dst = target/p.name
-        if not dst.exists():
-            with tempfile.NamedTemporaryFile(dir=target, delete=False) as temp:
-                name = Path(temp.name)
+        if name in checked:
+            return checked[name]
+        src,dst=source/name,target/name
+        need(src.is_file() and not src.is_symlink(),'invalid source')
+        if not dst.exists() and not dst.is_symlink():
+            # This is the locked unpublished generation. No hard links on Android.
+            with tempfile.NamedTemporaryFile(dir=target,delete=False) as temp:
+                tmp=Path(temp.name)
                 try:
-                    with p.open('rb') as src:
-                        shutil.copyfileobj(src, temp)
+                    with src.open('rb') as inp:
+                        shutil.copyfileobj(inp,temp)
                     temp.flush()
-                    os.link(name, dst)
+                    os.fsync(temp.fileno())
+                    if not dst.exists() and not dst.is_symlink():
+                        tmp.rename(dst)
                 finally:
-                    name.unlink(missing_ok=True)
+                    tmp.unlink(missing_ok=True)
+        checked[name]=not dst.is_symlink() and dst.is_file() and digest(src)==digest(dst)
+        return checked[name]
+    need(put('profile.bin'),'incompatible profile')
+    accepted=set()
+    for name,deps in dependencies229(source,rows):
+        if all(put(d) for d in deps) and put(name):
+            accepted.add(name)
+        else:
+            print('GOW229 pending conflict',name,file=sys.stderr)
+    if accepted:
+        need(accepted<=index(target,False).keys(),'missing after merge')
+    print('GOW229 requested=%d verified=%d pending=%d' %
+          (len(rows),len(accepted),len(rows)-len(accepted)), file=sys.stderr)
+    return accepted
 
 
 def export_zip(folder, dest, title, version):
@@ -291,9 +365,15 @@ def migrate(owner, target):
     return True
 
 
-def learned176():
+def learned176(trained=False,entry=None):
     import base64, zlib
     from gow175_model import TABLE, SHA256
+    if trained:
+        import gow175_model as model
+        if hasattr(model,'TABLE229'):
+            TABLE,SHA256=model.TABLE229,model.SHA229
+    if entry is not None:
+        TABLE,SHA256=entry
     raw=zlib.decompress(base64.b64decode(TABLE,validate=True))
     need(hashlib.sha256(raw).hexdigest()==SHA256,'learned state integrity')
     magic,n,count=struct.unpack_from('<III',raw)
@@ -318,6 +398,19 @@ def learned176():
         offset=end
     need(offset==len(raw),'model extent')
     return raw[12:156],stages,keys
+
+
+def targets230(kinds):
+    """Reserve exact WAD and executable programs even when the regional scan is off."""
+    import gow175_model as model
+    extra={}
+    for title,version,table,sha in getattr(model,'BANKS229',()):
+        _,stages,_=learned176(entry=(table,sha))
+        for seed,row in stages.values():
+            kind={0:65,1:69,6:81}[row[56]]
+            need(extra.setdefault(seed,kind)==kind,'conflicting shader kinds')
+    kinds.update(extra)
+    return kinds
 
 
 def seed_orphans177(donor,target):
@@ -357,13 +450,85 @@ def seed_orphans177(donor,target):
     print('GOW177 retained local stage pairs',count,file=sys.stderr)
 
 
+def source_profiles229(root,title,version):
+    # Resolve only committed app-private generations of the same title/update.
+    # The renderer rechecks the compiler profile and each module fingerprint.
+    if not BUCKET.fullmatch(root.name) or root.is_symlink():
+        return
+    for other in sorted(root.parent.iterdir()):
+        if other==root or other.is_symlink() or not BUCKET.fullmatch(other.name):
+            continue
+        try:
+            stamp=other/'last174'
+            if stamp.is_symlink() or stamp.read_text().split()!=[title,version]:
+                continue
+            for home in (other/'r73').glob('*'):
+                if not BUCKET.fullmatch(home.name) or home.resolve()!=home:
+                    continue
+                gen=current(home,title,repair=False,refs=('active',))
+                if gen:
+                    folder=recipes(gen,title)
+                    if folder.resolve()==folder and profile(folder)==other.name:
+                        yield folder
+        except (ValueError, OSError, KeyError, TypeError):
+            continue
+
+
+def register_sources229(root,target,title,version):
+    dest=target.parents[2]
+    if (dest.parent.parent!=root/'r73' or not (dest/'building').is_file()
+            or str(dest)!=os.getenv('GOW123_ROOT')):
+        return
+    dirs=list(source_profiles229(root,title,version))
+    atomic(dest/'sources229',''.join(str(src)+'\n' for src in dirs))
+    print('GOW229 local profile sources',len(dirs),file=sys.stderr)
+
+
 def prepare175(root,title,version,wad,target=None,output=None):
     if not learned_title179(title,version) or not wad.is_file():
         return
     if target is None and (root/'incoming174'/title/'selected').exists():
         return
-    profile,stages,keys=learned176()
+    import gow175_model as model
     known=set(catalog(wad))
+    siblings=False
+    if target is None:
+        siblings=next(source_profiles229(root,title,version),None) is not None
+    elif os.getenv('GOW123_ROOT'):
+        sources=Path(os.environ['GOW123_ROOT'])/'sources229'
+        siblings=sources.is_file() and sources.stat().st_size>0
+    banks=getattr(model,'BANKS229',()) if os.getenv('GOW229_PRESET') else ()
+    if banks:
+        # Prefer the matching title. Each bank retains its original profile,
+        # fingerprint, specialization and slot namespace until native validation.
+        records=sorted(banks,key=lambda b:(b[0]!=title,canonical181(b[1])!=canonical181(version)))
+        models=(learned176(entry=row[2:]) for row in records)
+    else:
+        models=(learned176(),)
+    parts=[]
+    for profile,stages,keys in models:
+        chunk=select229(known,target,profile,stages,keys,siblings)
+        if chunk:
+            parts.append(chunk)
+    if not parts:
+        return
+    raw=b''.join(parts)
+    print('GOW229 preset=%s internal=%s banks=%d candidates=%d' %
+          (os.getenv('GOW229_PRESET','unknown'),os.getenv('GOW229_INTERNAL','unknown'),
+           len(parts),sum(struct.unpack_from('<I',x,8)[0] for x in parts)),file=sys.stderr)
+    sha=hashlib.sha256(raw).hexdigest()
+    path=output or wad.parent/('state176-'+sha)
+    if not path.is_file() or digest(path)!=sha:
+        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        Path(f.name).replace(path)
+    need(digest(path)==sha,'offline model readback')
+    return path
+
+
+def select229(known,target,profile,stages,keys,siblings=False):
     hit={k for k,(seed,_) in stages.items() if seed in known}
     local=set()
     names=set()
@@ -383,7 +548,7 @@ def prepare175(root,title,version,wad,target=None,output=None):
             perm=struct.unpack_from('<I',row,32)[0]
             if f'0x{k:016x}.meta' in names and f'0x{seed:016x}_{perm}.spv' in names:
                 local.add(k)
-    available=hit|local
+    available=set(stages) if siblings else hit|local
     selected=[]
     used=set()
     mixed=0
@@ -396,15 +561,8 @@ def prepare175(root,title,version,wad,target=None,output=None):
         return
     raw=struct.pack('<III',176,len(used),len(selected))+profile
     raw+=b''.join(stages[k][1] for k in sorted(used))+b''.join(selected)
-    # The selected subset changes when WADs are added or removed.
-    sha=hashlib.sha256(raw).hexdigest()
-    path=output or wad.parent/('state176-'+sha)
-    if not path.is_file() or digest(path)!=sha:
-        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
-            f.write(raw)
-        Path(f.name).replace(path)
     print('GOW177 candidate keys',len(selected),'stages',len(used),'requireLocal',mixed,file=sys.stderr)
-    return path
+    return raw
 
 
 def broad180(keys):
@@ -579,7 +737,7 @@ def main(args):
         return
     if action=='complete':
         selected = root/'incoming174'/title/'selected'
-        if selected.is_file() and pending(root,title,version):
+        if selected.is_file() and pending(root,title,version) and not (selected.parent/"retry229").exists():
             selected.replace(selected.parent/'applied')
         return
     if (action=='precompile' and plan and os.getenv('GOW165_TURNIP') and
@@ -591,10 +749,23 @@ def main(args):
         except (OSError,ValueError,struct.error) as err:
             print('GOW180 optional plan skipped',type(err).__name__,file=sys.stderr)
     target=Path(cache)/'cache'/title
+    if action=='precompile' and os.getenv('GOW123_ROOT') and target.is_dir():
+        dest=Path(os.environ['GOW123_ROOT'])
+        if target==recipes(dest,title) and (dest/'building').is_file():
+            register_sources229(root,target,title,version)
+            rows,_=_scan229(target,False)
+            for key in target.glob('*.key'):
+                if key.name not in rows:
+                    print('GOW229 invalid donor',key.name,file=sys.stderr)
+                    key.unlink()
     source=pending(root,title,version)
     if source:
         try:
-            merge(source,target)
+            good=merge(source,target)
+            if len(good)!=len(index(source,False)):
+                atomic(source.parent/'retry229',source.name)
+            else:
+                (source.parent/'retry229').unlink(missing_ok=True)
         except ValueError:
             # Preserve the live cache and allow a subsequent normal precompile.
             marker = source.parent/'selected'
@@ -602,9 +773,9 @@ def main(args):
                 marker.replace(source.parent/'conflict')
             raise
         print('GOW174 offline import',title,root.name[:12],file=sys.stderr)
-    if wad and target.is_dir():
+    if target.is_dir() and Path(wad).is_file():
         # Re-select after generation choice and import. No new keys is a normal warm hit.
-        if not source and (target/'profile.bin').is_file() and Path(__file__).with_name('gow175_model.py').is_file():
+        if (target/'profile.bin').is_file() and Path(__file__).with_name('gow175_model.py').is_file():
             try:
                 output=Path(plan+'.state')
                 output.unlink(missing_ok=True)

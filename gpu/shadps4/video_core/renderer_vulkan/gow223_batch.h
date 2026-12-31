@@ -38,3 +38,40 @@ struct Batch {
     }
 };
 }
+
+#include <cstdlib>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
+namespace Gow223 {
+// A driver hit is not a recipe. Keep candidates outside the active database
+// until the Python publisher verifies the whole dependency graph.
+inline bool Stage229(const std::vector<std::uint8_t>& bytes, std::uint64_t hash) {
+    const char* root=std::getenv("GOW123_ROOT");
+    if (!root || !std::getenv("GOW3_PRECOMPILE_ONLY") || bytes.size()!=1612) return false;
+    namespace fs=std::filesystem;
+    std::error_code ec;
+    const auto folder=fs::path(root)/"optional229";
+    if (!fs::is_regular_file(folder.parent_path()/"building",ec)) return false;
+    fs::create_directories(folder,ec);
+    if (ec || fs::is_symlink(folder,ec)) return false;
+    char name[32]{};
+    std::snprintf(name,sizeof(name),"g_0x%016llx.key",static_cast<unsigned long long>(hash));
+    const auto path=folder/name;
+    if (fs::exists(path,ec) || ec) return false;
+    auto tmp=path;
+    tmp+=".tmp";
+    std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+    out.close();
+    if (!out) return false;
+    std::vector<std::uint8_t> check(bytes.size());
+    std::ifstream in(tmp,std::ios::binary);
+    if(!in.read(reinterpret_cast<char*>(check.data()),check.size()) || check!=bytes ||
+       in.peek()!=std::char_traits<char>::eof()) return false;
+    fs::rename(tmp,path,ec);
+    return !ec;
+}
+}

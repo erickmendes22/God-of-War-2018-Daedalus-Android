@@ -92,7 +92,7 @@ class R73(unittest.TestCase):
         cfg=dict(driver_key=key,identity=f'custom-{key}-{lib}  path-gow131-ubo2')
         self.assertEqual(self.launch('game',**cfg)['GOW137_ORDERED'],'1')
         self.assertNotIn('GOW2018_IR3_83',self.launch(**cfg))
-        for delta in (dict(identity=f'custom-{key}-{LIB}  path'),dict(level='1'),dict(level='2'),dict(selection='540p')):
+        for delta in (dict(identity=f'custom-{key}-{LIB}  path'),dict(level='1'),dict(level='2'),dict(selection='unsupported')):
             self.assertNotIn('GOW137_ORDERED',self.launch('game',**(cfg|delta)))
 
     def test_companion135(self):
@@ -101,6 +101,8 @@ class R73(unittest.TestCase):
         profile = dict(driver_key=package, identity=f'custom-{package}-{library}  path-gow131-ubo2',
                        GOW2018_IR3_83='stale')
         offline = self.launch(**profile)
+        for preset in ('360p','480p','540p','native'):
+            self.assertIn('GOW123_ROOT',self.launch(**(profile | dict(selection=preset))))
         self.assertNotIn('GOW2018_IR3_83',offline)
         self.assertNotIn('GOW223_COLD',offline)
         (cache.recipes(self.root)/'a.key').unlink()
@@ -111,7 +113,7 @@ class R73(unittest.TestCase):
         self.assertEqual(offline['GOW3_GPU_COMPILER_WORKERS'], '1')
         self.assertTrue(all(offline[k]=='1' for k in FLAGS))
         self.assertNotIn('GOW2018_IR3_83', self.launch(GOW2018_IR3_83='stale'))
-        for change in (dict(level='1'),dict(level='2'),dict(selection='540p'),
+        for change in (dict(level='1'),dict(level='2'),dict(selection='unsupported'),
                        dict(identity=f'custom-{package}-{LIB}  path'),dict(profile59='0')):
             env = self.launch(**(profile | change))
             self.assertNotIn('GOW2018_IR3_83',env)

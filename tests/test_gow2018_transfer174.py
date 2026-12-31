@@ -46,7 +46,7 @@ class Transfer(unittest.TestCase):
         value=p.stage_id(seed,0)
         (folder/'profile.bin').write_bytes(bytes(38)+b'a'*64+bytes(42))
         (folder/f'0x{seed:016x}_0.spv').write_bytes(struct.pack('<5I',0x07230203,0,0,0,0))
-        (folder/f'0x{value:016x}.meta').write_bytes(struct.pack('<IIQQ',12,142,value,0))
+        (folder/f'0x{value:016x}.meta').write_bytes(struct.pack('<IIQQ',12,142,value,0)+bytes(11000))
         (folder/f'c_0x{value:016x}.key').write_bytes(struct.pack('<IIQ',13,1,value))
         (folder/'driver-v1').mkdir()
         (folder/'driver-v1'/'0.bin').write_bytes(b'private')

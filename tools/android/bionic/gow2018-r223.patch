@@ -52,7 +52,7 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cp
              progress(done, std::max(expected, num_total_pipelines));
          }
      };
-@@ -1112,6 +1128,34 @@
+@@ -1112,6 +1128,44 @@
          sizeof(GraphicsPipelineKey)==352 ? std::getenv("GOW180_PLAN") : nullptr;
      const auto hash180=[](const Gow180::Bytes& b){return XXH3_64bits(b.data()+8,352);};
      Gow180::Sources sources180;
@@ -68,10 +68,20 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cp
 +            workers223->batch223=&batch223;
 +        }
 +    }
++    std::array<Gow180::Bytes,Gow223::Batch::Capacity> pending229{};
++    u32 staged229{}, failed229{};
++    auto stage229=[&](const Gow180::Bytes& data) {
++        if(data.size()==1612 && Gow223::Stage229(data,hash180(data))) ++staged229;
++        else ++failed229;
++    };
 +    auto flush223=[&](u32& completed) {
 +        if (!workers223 || !batch223.count) return;
++        unsigned slot229=0;
 +        batch223.Flush(*workers223,[&](u64 tag,bool ok) {
 +            if (ok && Gow196::progress.enabled) Gow196::progress.done.insert(tag);
++            auto& data=pending229[slot229++];
++            if (ok && !data.empty()) stage229(data);
++            data.clear();
 +            if (!ok) --completed;
 +        });
 +        if (Gow197::Sample().defer(0)) workers223.reset();
@@ -87,7 +97,7 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cp
      u32 reused201{};
      const auto load166 = [&](std::vector<u8>&& data) {
              ++num_total_pipelines;
-@@ -1140,19 +1184,27 @@
+@@ -1140,19 +1194,27 @@
  
              bool result{};
              if (is_compute) {
@@ -117,7 +127,7 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cp
      if (offline165)
          std::fprintf(stderr,"GOW196 mandatory visited=%u reused=%u created=%u failed=%u\n",
              num_total_pipelines,reused201,num_pipelines-reused201,num_total_pipelines-num_pipelines);
-@@ -1194,16 +1246,23 @@
+@@ -1194,16 +1256,23 @@
          Gow180::Group203(candidates);
          Gow180::Replay203 memo203;
          Offline202::Fragment stage202;
@@ -142,7 +152,12 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cp
                      stage202=Offline202::Fragment{};
                      return stage202.emit(*pair.fragment,bytes,pools,profile,meta201,stats202);
                  }))) {
-@@ -1220,6 +1279,7 @@
+@@ -1216,10 +1285,12 @@
+             if (pair.fragment ? Gow196::progress.Reuse(optional196) :
+                                 Gow196::progress.ReuseBlob(optional196,bytes)) {
++                if (!pair.fragment) stage229(bytes);
+                 ++reusedOptional;
+                 advance202();
                  continue;
              }
              if (!(attempted%32)) {
@@ -150,7 +165,7 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cp
                  size_t size181=0;
                  const auto result181=VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineCacheData(
                      instance.GetDevice(),*pipeline_cache,&size181,nullptr);
-@@ -1236,43 +1296,48 @@
+@@ -1236,43 +1307,53 @@
              rd.Read(version);
              rd.Read(kind);
              if (version!=Serialization::PipelineKeyVersion || kind) continue;
@@ -197,12 +212,17 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cp
                  if (pair.fragment) ++stats202.built;
                  ++accepted;
 -                if (Gow196::progress.enabled) Gow196::progress.done.insert(optional196);
++                if (!pair.fragment) {
++                    if (!workers223) stage229(pair.build());
++                    else if (batch223.count) pending229[batch223.count-1]=pair.build();
++                }
 +                if ((!workers223 || pair.fragment) && Gow196::progress.enabled) Gow196::progress.done.insert(optional196);
              }
              ++attempted;
              advance202();
          }
 +        flush223(accepted);
++        std::fprintf(stderr,"GOW229 optional staged=%u writeFailed=%u scratchOnly=%u\n",staged229,failed229,stats202.built);
 +        std::fprintf(stderr,"GOW223 total queued=%u failed=%u\n",batch223.queued,batch223.failed);
 +        std::fprintf(stderr,"GOW224 scratch created=%u reused=%u\n",created224,reused224);
          const auto ms180=std::chrono::duration_cast<std::chrono::milliseconds>(

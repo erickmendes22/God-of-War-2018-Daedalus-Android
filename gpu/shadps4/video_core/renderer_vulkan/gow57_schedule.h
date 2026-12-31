@@ -159,6 +159,34 @@ inline constexpr Entry entries[]={
 // The tiled list compactor uses local IDs 0..8 as class counter owners.
 // With two valid rows the original swizzle excludes IDs 0..3. Keep the
 // interior mapping and enumerate only that partial group in row order.
+// The lighting classifier flattens (x,y) to y*width+x. A descriptor
+// length check alone allows surplus columns to overwrite the next row.
+// Keep helper lanes active for all quad operations. Only predicate writes
+// and their corresponding list counters, before any shader scheduling.
+inline bool guardLightingRows(std::vector<W>& code) {
+    if (code.size()!=28825 || code[3]!=4485) return false;
+    W hash=2166136261u;
+    for (W w:code) hash=(hash^w)*16777619u;
+    if (hash!=0x8d15a68cu) return false;
+    // %352 = (x >= width || y >= height), %365 = fast path.
+    // %432 = !%365. All eleven masks are OpLogicalAnd.
+    constexpr W fast[] = {6772,6809,6851,6898,6945};
+    constexpr W slow[] = {27920,28221,28258,28322,28375,28512};
+    const auto mask=[&](W at,W source) {
+        return code[at]==((5u<<16)|167u) && code[at+1]==3 && code[at+3]==source;
+    };
+    for (auto at:fast) if (!mask(at,365)) return false;
+    for (auto at:slow) if (!mask(at,432)) return false;
+    for (auto at:fast) code[at+3]=4486;
+    for (auto at:slow) code[at+3]=4487;
+    code.insert(code.begin()+7178,{(5u<<16)|167u,3,4487,432,4485});
+    code.insert(code.begin()+6708,{
+        (4u<<16)|168u,3,4485,352,
+        (5u<<16)|167u,3,4486,365,4485});
+    code[3]=4488;
+    return true;
+}
+
 inline bool tiles58(uint64_t id) {
     return id == 0x417fd8da && std::getenv("GOW2018_TILES58") != nullptr;
 }
@@ -701,6 +729,7 @@ inline bool experimental115() {
     return allow;
 }
 inline bool candidate(uint64_t id) {
+    if (id==0x1c4a6ec1ULL) return true;
     if (::Vulkan::Gow163::candidate(id)) return true;
     if (::Vulkan::Gow162::profile(id) || ::Vulkan::Gow162::lookup(id)) return true;
     if (enabled() && experimental115()) for (const auto& row:schedules111) if (row.shader==id) return true;
@@ -714,6 +743,16 @@ inline bool candidate(uint64_t id) {
     return false;
 }
 inline void prepareOriginal(std::vector<W>& code,uint64_t id) {
+    if (id==0x1c4a6ec1ULL) {
+        if (code.size()==28839 && code[3]==4488 && code[6708]==((4u<<16)|168u) &&
+            code[6710]==4485 && code[6711]==352) {
+            std::fprintf(stderr,"GOW228 lighting row guard=1 cached=1\n");
+            return;
+        }
+        const bool guarded=guardLightingRows(code);
+        std::fprintf(stderr,"GOW228 lighting row guard=%d words=%zu\n",int(guarded),code.size());
+        if (guarded) return;
+    }
     if(useSky95(id) && sky95(code)) return;
     if (tiles58(id)) {
         const bool patched = remap58(code);

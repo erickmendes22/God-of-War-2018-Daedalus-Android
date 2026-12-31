@@ -61,7 +61,7 @@ def slot(root, title=TITLE):
                 profile=digest(recipes(root, title) / 'profile.bin'))
 
 
-def current(home, title=TITLE, repair=True, refs=('active', 'previous')):
+def current(home, title=TITLE, repair=True, refs=('active', 'previous'), salvage=False):
     for name in refs:
         ref = home / name
         if not ref.is_file():
@@ -77,7 +77,9 @@ def current(home, title=TITLE, repair=True, refs=('active', 'previous')):
             if manifest['profile_id'] != home.name or manifest['slot'] != slot(path, title):
                 raise ValueError('cache changed')
             if sum(1 for _ in recipes(path, title).glob('*.key')) < manifest['count']:
-                raise ValueError('missing recipes')
+                if not salvage:
+                    raise ValueError('missing recipes')
+                print('GOW229 salvage remaining offline recipes',file=sys.stderr)
             return path
         except (OSError, ValueError, KeyError, TypeError) as err:
             print('GOW123 rollback', name, err, file=sys.stderr)
@@ -133,7 +135,7 @@ def recover_checkpoint(home, legacy, path, title):
 
 
 def begin(home, legacy, action, title=TITLE):
-    prior = current(home, title)
+    prior = current(home, title, salvage=action=='precompile')
     if action == 'game':
         if prior:
             atomic(prior/'booting', 'pending')
@@ -206,7 +208,10 @@ def begin(home, legacy, action, title=TITLE):
             if src.name != 'profile.bin' and src.suffix not in ('.meta','.spv','.key'):
                 continue
             if src.is_symlink() or not src.is_file() or not src.stat().st_size:
-                raise ValueError('invalid recipe')
+                if src.name=='profile.bin':
+                    raise ValueError('invalid profile')
+                print('GOW229 invalid donor file',src.name,file=sys.stderr)
+                continue
             shutil.copyfile(src, target/src.name)
     print('GOW123 donor', (prior.name if prior else 'legacy'), 'keys',
           sum(1 for _ in target.glob('*.key')), file=sys.stderr)
@@ -236,6 +241,50 @@ def verify_recipes194(folder, expected):
     print('GOW194 recipes_verified=%d files_synced=%d' % (len(rows),files),file=sys.stderr)
 
 
+def optional229(dest,folder):
+    """Admit only completed graphics builds with every stage on this disk."""
+    from pipelines174 import _scan229, NAME, check_cancel
+    pending=dest/'optional229'
+    if pending.is_symlink() or not pending.is_dir():
+        return 0
+    _,stages=_scan229(folder,False)
+    accepted=conflicts=missing=0
+    for src in pending.glob('*.key'):
+        check_cancel()
+        if not NAME.fullmatch(src.name) or not src.name.startswith('g_') or src.is_symlink():
+            continue
+        out=folder/src.name
+        if out.is_symlink() or out.exists():
+            conflicts+=1
+            continue
+        if not src.is_file() or src.stat().st_size!=1612:
+            missing+=1
+            continue
+        data=src.read_bytes()
+        version,kind,*ids=struct.unpack_from('<II6Q',data)
+        if (version!=13 or kind or not any(ids) or any(i and i not in stages for i in ids)
+                or any(struct.unpack_from('<Q',data,i)[0]>32 for i in (872,1264,1528))
+                or any(data[1584:1600])):
+            missing+=1
+            continue
+        try:
+            with src.open('rb') as f:
+                os.fsync(f.fileno())
+            src.rename(out)
+        except OSError as exc:
+            print('GOW229 deferred',src.name,exc,file=sys.stderr)
+            missing+=1
+            continue
+        if out.read_bytes()!=data:
+            out.rename(src)
+            missing+=1
+            continue
+        accepted+=1
+    print('GOW229 optional restored-ready=%d occupied=%d deferred=%d' %
+          (accepted,conflicts,missing),file=sys.stderr)
+    return accepted
+
+
 def promote(dest, result):
     home = dest.parent
     if not (dest/'building').is_file() and not (dest/'saved').is_file():
@@ -255,14 +304,22 @@ def promote(dest, result):
     required = int(expected.read_text()) if expected.exists() else n
     if required != n and not count:
         raise ValueError('offline reconstructed recipes missing before promotion')
+    mandatory229=loaded
+    extra=0
     partial = report['status']=='partial' or loaded != n or count != n or required != n
     if os.getenv('GOW3_PRECOMPILE_ONLY')=='1':
+        if not partial:
+            extra=optional229(dest,folder)
+            count+=extra
+            loaded+=extra
+            n+=extra
         try:
             verify_recipes194(folder,count)
         except (ValueError,struct.error,OSError) as exc:
             print('GOW_CACHE_WARNING phase=recipes',exc,file=sys.stderr)
             partial = True
     manifest = dict(profile_id=home.name, count=count, slot=slot(dest, title), loaded=loaded,
+                    mandatory229=mandatory229,optional229=extra,
                     total=max(n,count,required))
     if not (dest/'saved').is_file():
         print('GOW_CACHE_WARNING phase=marker verified slot',file=sys.stderr)
@@ -439,6 +496,9 @@ def main():
                         except (ImportError,ValueError,OSError,struct.error) as err:
                             (folder/'selected187').unlink(missing_ok=True)
                             print('GOW187 exact sources only',type(err).__name__,file=sys.stderr)
+                    from pipelines174 import targets230
+                    targets230(kinds)
+                    print('GOW230 reserved programs',len(kinds),file=sys.stderr)
                     targets=''.join(f'{seed} {kind}\n' for seed,kind in sorted(kinds.items()))
                     atomic(folder/'wanted176',targets)
                     env['GOW176_TARGETS']=str(folder/'wanted176')

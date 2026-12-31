@@ -238,7 +238,7 @@ if [ "$action" = game ] || [ "$action" = precompile ]; then
     key=$(printf '%s\n' "$identity" "${selection:-720p}" "${resolution:-720p}" "${GOW3_OUTPUT_RES:-native}" "${level:-0}" | sha256sum)
     key=${key%% *}
     [ "${#key}" = 64 ] || exit 2
-    export GOW131_CACHE_ID="$key"
+    export GOW131_CACHE_ID="$key" GOW229_PRESET="${selection:-720p}" GOW229_INTERNAL="${resolution:-720p}"
     root106="$files/gpu-r106/$key"
     export GOW3_GPU_USER_DIR="$root106/runtime" MESA_SHADER_CACHE_DIR="$root106/mesa"
     mkdir -p "$GOW3_GPU_USER_DIR" "$MESA_SHADER_CACHE_DIR"
@@ -526,8 +526,7 @@ if { [ "$turnip" = custom ] || [ "$turnip" = gen8 ]; } && [ "${level:-0}" = 0 ] 
         bf50eb4269a6a2d08f301a90ce988382068e801fd50e65ff49068e7ded982fe0:8253395062fa4af49591a5deaa4a89359ec68cb614dfcc901c7e25136773004f) companion135=135 ;;
     esac
     case "${selection:-720p}" in
-        720p) ;;
-        gsr720u|gsr720q|gsr720b|gsr720e|gsr720p|gsr1080q|gsr1080p) [ "$companion135" = 135 ] || companion135=0 ;;
+        360p|424p|480p|540p|720p|native|gsr720u|gsr720q|gsr720b|gsr720e|gsr720p|gsr1080q|gsr1080p) ;;
         *) companion135=0 ;;
     esac
     if [ "$companion135" = 135 ]; then
