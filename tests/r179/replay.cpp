@@ -38,7 +38,7 @@ struct Desc{bool Atlas203(const auto&,int)const{return false;}int GetSharp(const
 struct Info{std::array<Desc,0> images{};void Serialize(auto&){} Info(HwStage,u32,ShaderParams){} std::span<u32> replay175;bool translation_failed{},has_fetch_shader{},invalid175{};std::array<Desc,2> buffers;};
 int UniformBufferSizeLog2(const Profile& p,auto&,auto&,int,u32 i){return p.uniform_buffer_level && i==unsigned(!p.uniform_adreno840)?12:0;}
 namespace Gcn {struct FetchShaderSnapshot{Info*info;};struct ScopedFetchShaderSnapshot{FetchShaderSnapshot&x;};}
-struct StageSpecialization{Backend::Bindings b;RuntimeInfo rt;StageSpecialization(Info&,RuntimeInfo r,auto&,Backend::Bindings a):b(a),rt(r){}void Serialize(Serialization::Archive&a){Serialization::Writer w{a};w.Write(b);w.Write(rt);}};
+struct StageSpecialization{std::bitset<128> bitset{};Backend::Bindings b;RuntimeInfo rt;StageSpecialization(Info&,RuntimeInfo r,auto&,Backend::Bindings a):b(a),rt(r){}void Serialize(Serialization::Archive&a){Serialization::Writer w{a};w.Write(b);w.Write(rt);}};
 namespace Wad137 {std::span<const u32> Code175(u64){static u32 data[]={123};return data;}}
 auto TranslateProgram(auto&&,Pools&,Info&,RuntimeInfo&,const Profile&p){return p.uniform_adreno840;}
 namespace Backend::SPIRV{

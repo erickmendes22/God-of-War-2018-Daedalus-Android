@@ -25,7 +25,7 @@ class OfflineResume(unittest.TestCase):
         (self.folder/'profile.bin').write_bytes(bytes(38)+b'a'*64+bytes(42))
         key = pipelines174.stage_id(12,0)
         (self.folder/f'0x{12:016x}_0.spv').write_bytes(struct.pack('<5I',0x07230203,0,0,0,0))
-        (self.folder/f'0x{key:016x}.meta').write_bytes(struct.pack('<IIQQ',12,142,key,0))
+        (self.folder/f'0x{key:016x}.meta').write_bytes(struct.pack('<IIQQ',12,142,key,0)+bytes(11000))
         (self.folder/f'c_0x{key:016x}.key').write_bytes(struct.pack('<IIQ',13,1,key))
         (driver/'0.bin').write_bytes(struct.pack('<4I16sQQ4I16s',0x31434447,1,2,3,b'u',33,7,32,1,1,2,b'u')+b'x')
         self.side = driver/'completed196'

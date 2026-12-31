@@ -30,50 +30,6 @@ inline bool Publish(const std::filesystem::path& file,const void* data,size_t by
     std::filesystem::rename(temp,file,ec);
     return !ec;
 }
-// R195: only operate on the locked, uncommitted generation. Android may
-// deny link(2) even inside app-private storage. Move completed files on the
-// same filesystem, with dependencies first and no replacement of donors.
-template<class Stop>
-bool Merge195(const std::filesystem::path& scratch,const std::filesystem::path& dest,
-              bool has_profile,unsigned expected,Stop stop,bool locked=true) {
-    namespace fs=std::filesystem;
-    std::vector<fs::path> deps,keys;
-    std::error_code ec;
-    for(fs::directory_iterator it(scratch,ec),end; !ec && it!=end; it.increment(ec)) {
-        const auto name=it->path().filename();
-        if(has_profile && name=="profile.bin") continue;
-        if(!fs::is_regular_file(it->symlink_status(ec)) || ec) return false;
-        const auto status=fs::symlink_status(dest/name,ec);
-        if(status.type()!=fs::file_type::not_found) return false;
-        ec.clear();
-        (name.extension()==".key" ? keys : deps).push_back(name);
-    }
-    if(ec || keys.size()!=expected) return false;
-    deps.insert(deps.end(),keys.begin(),keys.end());
-    size_t done=0;
-    for(const auto& name:deps) {
-        if(stop()) break;
-        // The per-generation lock excludes other writers during this move.
-        if(locked) {
-            fs::rename(scratch/name,dest/name,ec);
-        } else {
-            // Standard offline preparation has no private generation lock.
-            // copy_file with no overwrite option refuses existing targets.
-            if(!fs::copy_file(scratch/name,dest/name,fs::copy_options::none,ec)) break;
-        }
-        if(ec) break;
-        ++done;
-    }
-    if(done==deps.size()) return true;
-    std::fprintf(stderr,"GOW195 transfer failed code=%d moved=%zu\n",ec.value(),done);
-    while(done) {
-        const auto& name=deps[--done];
-        if(locked) fs::rename(dest/name,scratch/name,ec);
-        else fs::remove(dest/name,ec);
-        if(ec) std::fprintf(stderr,"GOW195 rollback error=%d\n",ec.value());
-    }
-    return false;
-}
 // Compare complete serialized active specializations, never just the seed.
 // Return a new slot only for provably disjoint binding layouts. Existing
 // metadata, a conflicting live program and the reference bank stay immutable.
@@ -184,6 +140,50 @@ struct Slots230 {
         return true;
     }
 };
+// R195: only operate on the locked, uncommitted generation. Android may
+// deny link(2) even inside app-private storage. Move completed files on the
+// same filesystem, with dependencies first and no replacement of donors.
+template<class Stop>
+bool Merge195(const std::filesystem::path& scratch,const std::filesystem::path& dest,
+              bool has_profile,unsigned expected,Stop stop,bool locked=true) {
+    namespace fs=std::filesystem;
+    std::vector<fs::path> deps,keys;
+    std::error_code ec;
+    for(fs::directory_iterator it(scratch,ec),end; !ec && it!=end; it.increment(ec)) {
+        const auto name=it->path().filename();
+        if(has_profile && name=="profile.bin") continue;
+        if(!fs::is_regular_file(it->symlink_status(ec)) || ec) return false;
+        const auto status=fs::symlink_status(dest/name,ec);
+        if(status.type()!=fs::file_type::not_found) return false;
+        ec.clear();
+        (name.extension()==".key" ? keys : deps).push_back(name);
+    }
+    if(ec || keys.size()!=expected) return false;
+    deps.insert(deps.end(),keys.begin(),keys.end());
+    size_t done=0;
+    for(const auto& name:deps) {
+        if(stop()) break;
+        // The per-generation lock excludes other writers during this move.
+        if(locked) {
+            fs::rename(scratch/name,dest/name,ec);
+        } else {
+            // Standard offline preparation has no private generation lock.
+            // copy_file with no overwrite option refuses existing targets.
+            if(!fs::copy_file(scratch/name,dest/name,fs::copy_options::none,ec)) break;
+        }
+        if(ec) break;
+        ++done;
+    }
+    if(done==deps.size()) return true;
+    std::fprintf(stderr,"GOW195 transfer failed code=%d moved=%zu\n",ec.value(),done);
+    while(done) {
+        const auto& name=deps[--done];
+        if(locked) fs::rename(dest/name,scratch/name,ec);
+        else fs::remove(dest/name,ec);
+        if(ec) std::fprintf(stderr,"GOW195 rollback error=%d\n",ec.value());
+    }
+    return false;
+}
 inline bool RebuildBank229(std::ifstream& in,bool& consumed,const Shader::Profile& profile,Shader::Pools& pools,
                     const std::function<void(u32,u32)>& progress) {
     const auto title=std::string(Common::ElfInfo::Instance().GameSerial());

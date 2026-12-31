@@ -13,7 +13,7 @@ class Incremental(unittest.TestCase):
             tag=p.stage_id(7,0)
             (folder/'profile.bin').write_bytes(bytes(38)+b'a'*64+bytes(42))
             (folder/'0x0000000000000007_0.spv').write_bytes(struct.pack('<5I',0x07230203,0,0,0,0))
-            (folder/f'0x{tag:016x}.meta').write_bytes(struct.pack('<IIQQ',12,142,tag,0))
+            (folder/f'0x{tag:016x}.meta').write_bytes(struct.pack('<IIQQ',12,142,tag,0)+bytes(11000))
             (folder/f'c_0x{tag:016x}.key').write_bytes(struct.pack('<IIQ',13,1,tag))
             archive=root/'recipes.zip'
             p.export_zip(folder,archive,p.TITLE,'1.35')

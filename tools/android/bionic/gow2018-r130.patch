@@ -867,7 +867,7 @@ index 22ebd5b4..dd9a839c 100644
      }
      bound_images.clear();
      bound_buffers.clear();
-@@ -2961,12 +2976,32 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
+@@ -2961,12 +2976,20 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
      return true;
  }
 
@@ -883,23 +883,10 @@ index 22ebd5b4..dd9a839c 100644
 +        stat.slots += stage.buffers.size();
 +        stat.uniform += std::popcount(uniform_mask);
 +    }
-+    // CollectRingBindings appends unique indices in ascending order.
-+    // Both the cursor and stage pointer expire at the end of this call.
-+    const RingStage* rings = nullptr;
-+    for (u32 i = 0; i < num_ring_stages; ++i) {
-+        if (ring_stages[i].info == &stage) {
-+            rings = &ring_stages[i];
-+            break;
-+        }
-+    }
-+    u32 cursor = 0;
      for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
          const auto& desc = stage.buffers[buffer_index];
 +        const bool uniform = buffer_index < 16 && ((uniform_mask >> buffer_index) & 1u);
--        const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
-+        const RingBinding* ring = nullptr;
-+        if (rings && cursor < rings->count && rings->bindings[cursor].index == buffer_index)
-+            ring = &rings->bindings[cursor++];
+         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
          if (ring) {
              // Copied by the GPU command thread into the constant ring (read-only).
 @@ -3094,32 +3117,40 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre

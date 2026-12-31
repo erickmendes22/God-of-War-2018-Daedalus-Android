@@ -19,7 +19,7 @@ class Persistence194(unittest.TestCase):
             key=pipelines174.stage_id(12,0)
             (folder/f'0x{12:016x}_0.spv').write_bytes(struct.pack('<5I',0x07230203,0,0,0,0))
             meta=folder/f'0x{key:016x}.meta'
-            meta.write_bytes(struct.pack('<IIQQ',12,142,key,0))
+            meta.write_bytes(struct.pack('<IIQQ',12,142,key,0)+bytes(11000))
             (folder/f'c_0x{key:016x}.key').write_bytes(struct.pack('<IIQ',13,1,key))
             gow_r73.verify_recipes194(folder,1)
             with self.assertRaises(ValueError):
