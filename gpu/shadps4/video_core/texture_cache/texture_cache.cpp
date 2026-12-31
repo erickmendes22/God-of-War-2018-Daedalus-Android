@@ -1872,13 +1872,12 @@ void TextureCache::RunGarbageCollector() {
     if (!cutoff) return;
     std::scoped_lock lock{mutex};
     if (has_pending_readbacks.load(std::memory_order_acquire)) return;
-    unsigned probes=128;
-    lru_cache.ForEachItemBelow(cutoff,[&](ImageId id) {
+    lru_cache.ScanCold(cutoff,128,[&](ImageId id) {
         const auto& image=slot_images[id];
         // Exact equality also excludes dirty, aliased and GPU-written images.
         if (image.flags!=ImageFlagBits::Registered || image.lru_touched_tick>cutoff ||
             !Gow118::cold238(image,[&](u64 tick){return scheduler.IsFree(tick);}))
-            return --probes==0;
+            return false;
         static thread_local u64 count{}, guestBytes{};
         guestBytes+=image.info.guest_size;
         FreeImage(id);

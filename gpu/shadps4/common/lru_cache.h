@@ -74,6 +74,23 @@ public:
         }
     }
 
+    // Keep a separate cursor for bounded maintenance. Never promote skipped
+    // entries or change the order used by ordinary pressure collection.
+    template <typename Func>
+    void ScanCold(TickType cutoff, size_t budget, Func&& visit) {
+        if (!cold_cursor) cold_cursor = first_item;
+        while (cold_cursor && budget) {
+            Item* item = cold_cursor;
+            if (item->tick > cutoff) {
+                cold_cursor = nullptr;
+                return;
+            }
+            cold_cursor = item->next;
+            --budget;
+            if (visit(item->obj)) return;
+        }
+    }
+
 private:
     size_t Build() {
         if (free_items.empty()) {
@@ -106,6 +123,7 @@ private:
     }
 
     void Detach(Item& item) {
+        if (cold_cursor == &item) cold_cursor = item.next;
         if (item.prev) {
             item.prev->next = item.next;
         }
@@ -130,6 +148,7 @@ private:
     std::deque<size_t> free_items;
     Item* first_item{};
     Item* last_item{};
+    Item* cold_cursor{};
 };
 
 } // namespace Common
