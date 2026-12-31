@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <sched.h>
+#include "gow241_topology.h"
 #include <unistd.h>
 #endif
 #include <atomic>
@@ -211,8 +212,14 @@ private:
         const char* profile = std::getenv("GOW3_AFFINITY_PROFILE");
         if (profile && profile[0] >= '1' && profile[0] <= '5' && !profile[1]) {
             cpu_set_t pool{};
-            if (sched_getaffinity(getpid(), sizeof(pool), &pool) == 0) {
-                for (int cpu = 6; cpu < CPU_SETSIZE; ++cpu) CPU_CLR(cpu, &pool);
+            if (profile[0]=='5' || sched_getaffinity(getpid(), sizeof(pool), &pool) == 0) {
+                if (profile[0]=='5') {
+                    const unsigned general=gow241_read().pool;
+                    for (int cpu=0;cpu<32;++cpu)
+                        if (general & (1u<<cpu)) CPU_SET(cpu,&pool);
+                } else {
+                    for (int cpu=6;cpu<CPU_SETSIZE;++cpu) CPU_CLR(cpu,&pool);
+                }
                 if (sched_setaffinity(0, sizeof(pool), &pool) != 0)
                     std::fprintf(stderr, "GOW copy worker=%u affinityError=%d\n", index, errno);
             } else {

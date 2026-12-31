@@ -18,22 +18,28 @@ HARNESS = r"""
 #include <sched.h>
 #include <cstdint>
 extern "C" {std::uint64_t runtime_disabled_optimizations=0;void init();}
+#ifndef HOST_CPUS
+#define HOST_CPUS 8
+#define PIN_CPU 6
+#define POOL_CPUS 6
+#endif
 int main(int argc, char** argv){
- cpu_set_t m{};for(int i=0;i<8;i++)CPU_SET(i,&m);assert(!sched_setaffinity(0,sizeof(m),&m));
+ cpu_set_t m{};for(int i=0;i<HOST_CPUS;i++)CPU_SET(i,&m);assert(!sched_setaffinity(0,sizeof(m),&m));
  init();
  auto count=atoi(getenv("GOW3_COPY_THREADS"));
  assert(argc==2 && count==atoi(argv[1]));
  std::barrier gate(count+1);
  std::atomic<int> finished{};
  std::jthread producer([&]{
- cpu_set_t pin{};CPU_SET(6,&pin);assert(!sched_setaffinity(0,sizeof(pin),&pin));
+ cpu_set_t pin{};CPU_SET(PIN_CPU,&pin);assert(!sched_setaffinity(0,sizeof(pin),&pin));
  for(int i=0;i<count;i++)Gow3Copy::Async([&]{
  cpu_set_t w{};assert(!sched_getaffinity(0,sizeof(w),&w));
- assert(CPU_COUNT(&w)==6 && !CPU_ISSET(6,&w)&&!CPU_ISSET(7,&w));
+ assert(CPU_COUNT(&w)==POOL_CPUS);
+ for(int cpu=0;cpu<POOL_CPUS;cpu++) assert(CPU_ISSET(cpu,&w));
  gate.arrive_and_wait();++finished;});
  gate.arrive_and_wait();
  Gow3Copy::AfterCopies([&]{assert(finished==count);++finished;});
- Gow3Copy::WaitAsync();assert(finished==count+1);assert(sched_getcpu()==6);
+ Gow3Copy::WaitAsync();assert(finished==count+1);assert(sched_getcpu()==PIN_CPU);
  });
 }
 """
@@ -48,17 +54,20 @@ class CopyIsolation(unittest.TestCase):
         source = (ROOT / "src/probe.c").read_text()
         start = source.index("static void setup_affinity79")
         setup = source[start:source.index("#endif", start)]
+        setup = setup.replace("sysconf(_SC_NPROCESSORS_CONF)", "8").replace(
+            '"/sys/devices/system/cpu"', '"."')
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             (tmp / "setup.c").write_text(
                 "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdlib.h>\n"
-                "#include <sched.h>\n#include <errno.h>\n" + setup +
+                "#include <sched.h>\n#include <errno.h>\n"
+                '#include <unistd.h>\n#include "gow241_android.h"\n' + setup +
                 "\nvoid init(void){setup_affinity79();}\n")
             (tmp / "common").mkdir()
             (tmp / "common/thread.h").write_text(
                 "namespace Common {inline void SetCurrentThreadName(const char*){}}")
             (tmp / "pool.cpp").write_text(HARNESS)
-            subprocess.run(["gcc", "-c", "setup.c"], cwd=tmp, check=True)
+            subprocess.run(["gcc", "-I", ROOT / "src", "-c", "setup.c"], cwd=tmp, check=True)
             subprocess.run(["g++", "-std=c++20", "-pthread", "-D__ANDROID__",
                             "-I.", "-I", ROOT, ROOT / "gpu/shim/gow3_copy.cpp",
                             "setup.o", "pool.cpp", "-o", "pool"], cwd=tmp, check=True)

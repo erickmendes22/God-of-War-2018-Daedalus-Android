@@ -303,7 +303,8 @@ case "${GOW138_RAM_PROFILE:-stock}" in
     8|12) export GOW155_STAGING="${GOW155_STAGING:-1}" ;;
 esac
 affinity_profile=5
-affinity_name='GpuComm 6 / DrawRec 7 / VkRecorder 0-5'
+affinity_name='automatic CPU topology, see GOW241'
+unset GOW241_PLAN
 export GOW3_AFFINITY_PROFILE="$affinity_profile"
 # The game-specific sampler cap is the only user-facing anisotropy setting.
 export GOW3_ANISOTROPY=0 GOW3_FRAMES_AHEAD=2

@@ -151,8 +151,17 @@ public:
                     "(tick resolution); core attribution is last-processor sample counts, "
                     "not exact residency; sampler_cpu_ms=%.2f;",
                     sampler_ms);
-        emit_core(6);
-        emit_core(7);
+#ifdef __ANDROID__
+        if (Gow3Affinity::SelectedProfile()==5) {
+            const auto plan=gow241_read();
+            for (int i=0;i<32;++i)
+                if ((plan.draw | plan.gpu) & (1u<<i)) emit_core(i);
+        } else
+#endif
+        {
+            emit_core(6);
+            emit_core(7);
+        }
         std::printf("\n");
     }
 

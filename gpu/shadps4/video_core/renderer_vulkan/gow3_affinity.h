@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdlib>
 #ifdef __ANDROID__
+#include "../../../shim/gow241_topology.h"
 #include <cerrno>
 #include <cstdio>
 #include <sched.h>
@@ -24,7 +25,7 @@ enum class Worker {
 };
 
 struct CpuSet {
-    std::array<int, 6> cpus;
+    std::array<int, 32> cpus;
     unsigned count;
 };
 
@@ -76,6 +77,16 @@ inline int SelectedProfile() {
 }
 
 #ifdef __ANDROID__
+inline CpuSet Targets(int profile, Worker worker) {
+    if (profile!=5) return Requested(profile,worker);
+    static const auto plan=gow241_read();
+    const unsigned mask=worker==Worker::DrawRec ? plan.draw :
+                        worker==Worker::GpuComm ? plan.gpu : plan.pool;
+    CpuSet result{};
+    for (int i=0;i<32;++i) if (mask & (1u<<i)) result.cpus[result.count++]=i;
+    return result;
+}
+
 inline const char* WorkerName(Worker worker) {
     switch (worker) {
     case Worker::GpuComm: return "GpuComm";
@@ -129,7 +140,7 @@ struct Registration {
 // return success but leave the entire cpuset unchanged. Probe again after
 // 1, 2, 4, then 8 seconds instead of writing every thread mask at 4 Hz.
 struct AuditRetry {
-    unsigned skip{}, failures{};
+    unsigned skip{}, failures{}, refresh{};
     bool due() {
         if (!skip) return true;
         --skip;
@@ -157,15 +168,11 @@ inline void Audit(int tid, const char* name, int last, bool active, AuditRetry& 
         if (errno != ESRCH) std::fprintf(stderr,"GOW79 audit tid=%d readError=%d\n",tid,errno);
         return;
     }
-    if (general) {
-        for (int i=0; i<6; ++i) CPU_SET(i, &target);
-    } else {
-        auto request = Requested(profile, it->second);
-        for (unsigned i=0; i<request.count; ++i) CPU_SET(request.cpus[i], &target);
-    }
+    const auto request=general ? Targets(5,Worker::VkRecorder) : Targets(profile,it->second);
+    for (unsigned i=0;i<request.count;++i) CPU_SET(request.cpus[i],&target);
     const bool violation=Outside(current,target);
     const bool submission=!general && it->second!=Worker::VkRecorder &&
-                          Requested(profile,it->second).count==1;
+                          request.count>=1;
     const bool recovering=submission && retry.failures!=0;
     auto restored=[&](const cpu_set_t& mask) {
         if (recovering) {
@@ -176,10 +183,20 @@ inline void Audit(int tid, const char* name, int last, bool active, AuditRetry& 
         }
         retry={};
     };
+    // A cpuset can temporarily narrow GpuComm to a subset. Ask for all
+    // intermediate cores again every 8s, without delaying violation checks.
+    if (!violation && profile==5 && submission && request.count>1 &&
+        Outside(target,current)) {
+        if (!retry.refresh) {
+            sched_setaffinity(tid,sizeof(target),&target);
+            retry.refresh=31;
+        } else --retry.refresh;
+        return;
+    }
     if (!violation) restored(current);
     int error=0;
     if (violation && sched_setaffinity(tid,sizeof(target),&target)) error=errno;
-    if (violation || (active && last==6 && !CPU_ISSET(6,&target))) {
+    if (violation || (active && last>=0 && last<CPU_SETSIZE && !CPU_ISSET(last,&target))) {
         cpu_set_t after{};
         const int readError = sched_getaffinity(tid,sizeof(after),&after) ? errno : 0;
         if (violation && (error || readError || Outside(after,target))) {
@@ -210,12 +227,12 @@ inline void Apply(Worker worker) {
         return;
     }
 
-    char requested_text[32] = "R77";
+    char requested_text[128] = "R77";
     char before_text[256] = "{}";
     char candidate_text[256] = "{}";
     char effective_text[256] = "{}";
     FormatCpus(before, before_text, sizeof(before_text));
-    const CpuSet requested = Requested(profile, worker);
+    const CpuSet requested = Targets(profile, worker);
     cpu_set_t candidate;
     CPU_ZERO(&candidate);
     if (profile > 0) {
@@ -229,7 +246,7 @@ inline void Apply(Worker worker) {
                 if (n > 0) used += static_cast<std::size_t>(n);
             }
             if (cpu >= 0 && cpu < CPU_SETSIZE) {
-                CPU_SET(cpu, &candidate); // Inherited pool excludes 6 and 7. Kernel enforces cpuset.
+                CPU_SET(cpu, &candidate); // Kernel enforces the current cpuset.
                 if (used < sizeof(requested_text)) {
                     n = std::snprintf(requested_text + used, sizeof(requested_text) - used, "%d", cpu);
                     if (n > 0) used += static_cast<std::size_t>(n);

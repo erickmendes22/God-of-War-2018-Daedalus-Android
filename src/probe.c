@@ -643,6 +643,7 @@ void runtime_restart(void) {
 #ifdef __ANDROID__
 #include <sched.h>
 #include <errno.h>
+#include "gow241_android.h"
 static void setup_affinity79(void) {
     const char *profile = getenv("GOW3_AFFINITY_PROFILE");
     if (!profile || !profile[0] || profile[1] || profile[0]<'1' || profile[0]>'5') return;
@@ -651,7 +652,16 @@ static void setup_affinity79(void) {
     cpu_set_t pool, actual, launch;
     const int have_launch = sched_getaffinity(0, sizeof(launch), &launch) == 0;
     CPU_ZERO(&pool);
-    for (int i=0; i<6; ++i) CPU_SET(i, &pool);
+    unsigned general=63;
+    if (profile[0]=='5') {
+        unsigned allowed=0;
+        if (have_launch) for (int i=0;i<32;++i) if (CPU_ISSET(i,&launch)) allowed|=1u<<i;
+        topology241("/sys/devices/system/cpu",sysconf(_SC_NPROCESSORS_CONF),allowed);
+        profile=getenv("GOW3_AFFINITY_PROFILE");
+        if (!profile) return;
+        general=gow241_read().pool;
+    }
+    for (int i=0;i<32;++i) if (general & (1u<<i)) CPU_SET(i,&pool);
     if (sched_setaffinity(0, sizeof(pool), &pool) ||
         sched_getaffinity(0, sizeof(actual), &actual)) {
         fprintf(stderr,"GOW79 pool setup failed errno=%d, keeping worker targets\n", errno);
@@ -667,7 +677,7 @@ static void setup_affinity79(void) {
         setenv("GOW3_COPY_THREADS",value,0);
     }
     unsigned mask=0;
-    for (int i=0; i<8; ++i) if (CPU_ISSET(i,&actual)) mask |= 1u<<i;
+    for (int i=0; i<32; ++i) if (CPU_ISSET(i,&actual)) mask |= 1u<<i;
     fprintf(stderr,"GOW79 profile=%s gow3-probe effective=0x%x cpu=%d\n",profile,mask,sched_getcpu());
 }
 #endif
