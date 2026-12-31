@@ -105,6 +105,12 @@ public:
         return fetch_shader;
     }
 
+private:
+    bool normal_layer246{};
+
+public:
+    bool WritesNormalLayer() const noexcept { return normal_layer246; }
+
     const GraphicsPipelineKey& GetGraphicsKey() const {
         return key;
     }

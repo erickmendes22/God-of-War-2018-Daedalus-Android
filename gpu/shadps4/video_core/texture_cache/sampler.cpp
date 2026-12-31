@@ -53,7 +53,7 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
     if (filter.keep_linear && (requestSingle || filter.bias != sampler.LodBias()+extra_lod_bias+lod62)) {
         static thread_local unsigned logged{};
         if (++logged <= 3)
-            std::fprintf(stderr, "GOW204 MRT5 linear=1 aniso=%.1f bias=%.2f effective=%.2f\n",
+            std::fprintf(stderr, "GOW246 material linear=1 aniso=%.1f bias=%.2f effective=%.2f\n",
                          max_anisotropy, sampler.LodBias()+extra_lod_bias+lod62, filter.bias);
     }
     if (single) {

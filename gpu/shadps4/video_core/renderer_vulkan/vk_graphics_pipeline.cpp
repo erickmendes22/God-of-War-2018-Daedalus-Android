@@ -10,6 +10,7 @@
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
+#include "gow246_normal.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_blend_rewrite.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -62,6 +63,10 @@ GraphicsPipeline::GraphicsPipeline(
         .offset = 0,
         .size = sizeof(Shader::PushData),
     };
+
+    // Classify once, outside DrawRec. No serialized key or shader changes.
+    const auto* fs246 = infos[u32(Shader::SwStage::Fragment)];
+    normal_layer246 = fs246 && Gow246::NormalLayer(fs246->pgm_hash);
 
     const vk::DescriptorSetLayout set_layout = *desc_layout;
     const vk::PipelineLayoutCreateInfo layout_info = {

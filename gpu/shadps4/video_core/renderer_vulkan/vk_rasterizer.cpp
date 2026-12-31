@@ -233,6 +233,20 @@ void Rasterizer::ProbePass(const Pipeline* pipeline, bool indirect, bool before)
     const bool quad=!cs && !indirect && regs.num_indices<=6;
     if (p.temporal) {
         if (before) ++p.event;
+        // Manual captures only. Pair the opaque normal grid with the same
+        // flip's lighting-normal grid, before any temporal reconstruction.
+        if (before && quad && !blend && !p.geometry && shader==0xb60e605cULL) {
+            for (auto id : bound_images) {
+                if (!id) continue;
+                auto& im=texture_cache.GetImage(id);
+                if (!im.backing || im.binding.is_target ||
+                    im.info.pixel_format!=vk::Format::eA2B10G10R10UnormPack32 ||
+                    im.backing->state.layout!=vk::ImageLayout::eShaderReadOnlyOptimal) continue;
+                const auto prior=p.count;
+                p.Grid(instance,scheduler,im,"opaque-normal");
+                if (p.count!=prior) { ++p.geometry; break; }
+            }
+        }
         // Match the lighting inputs by format, not a rotating guest address.
         if (cs && indirect && before && !p.compute) {
             VideoCore::Image *color=nullptr, *normal=nullptr, *depth=nullptr;
@@ -2154,10 +2168,12 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     material204 = false;
     sampler_lod_bias = 0.0f;
     if (!pipeline->IsCompute()) {
-        const auto mask = static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask;
+        const auto* graphics = static_cast<const GraphicsPipeline*>(pipeline);
+        const auto mask = graphics->GetGraphicsKey().mrt_mask;
         const bool gbuffer = (mask & 31) == 31 && db_desc.first && cb_descs[4].first;
-        // A native frame needs stable material filtering even without an upscaler.
-        material204 = filter204 && gbuffer;
+        // Normal overlays write 1-3 colour targets. Preserve their original mip
+        // interpolation without extending the upscaler's scene bias to them.
+        material204 = filter204 && (gbuffer || graphics->WritesNormalLayer());
         if (!Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias) &&
             std::popcount(mask & 0xff) >= 5 && (!upscaler->GowFsr() || gbuffer))
             sampler_lod_bias = upscaler->SceneMipBias();
