@@ -443,7 +443,86 @@ def embedded178(game,env,stamps,title=TITLE,version='01.35'):
         pass
 
 
+def viewport_keys232(identity, level):
+    """Enumerate the old R106 names for this exact library, UBO ABI and recovery level."""
+    driver, sep, ubo = identity.rpartition('-gow131-ubo')
+    if not sep or not ubo.isdigit():
+        raise ValueError('missing UBO identity')
+    def old(preset, internal, output):
+        suffix = '-viewport129' if preset in ('360p','480p','540p') else ''
+        lines = (driver+suffix+sep+ubo,preset,internal,output,level)
+        return hashlib.sha256(('\n'.join(lines)+'\n').encode()).hexdigest()
+    for mode in ('native','720p','540p','480p','424p','360p'):
+        yield old(mode,mode,'native')
+    for prefix in ('gsr','fsr'):
+        for mode,internal in [('720u','540p'),('720q','480p'),('720q','540p'),
+                              ('720b','480p'),('720e','424p'),('720p','360p'),
+                              ('1080q','720p'),('1080p','540p')]:
+            output = '1280x720' if mode.startswith('720') else '1920x1080'
+            yield old(prefix+mode,internal,output)
+
+
+def shared232(storage, identity, level):
+    """Pin one existing bucket in place, keeping native profile bytes and snapshots intact."""
+    import fcntl
+    shared = hashlib.sha256(f'{identity}\nmulti232\n{level}\n'.encode()).hexdigest()
+    keys = {shared, *viewport_keys232(identity,level)}
+    storage.mkdir(parents=True,exist_ok=True)
+    marker = storage/('.shared-'+shared)
+    with (storage/'.select232.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if marker.is_file() and not marker.is_symlink():
+            selected = marker.read_text().strip()
+            if selected in keys and not (storage/selected).is_symlink() and (storage/selected).is_dir():
+                return selected
+        choices = [(0,0,shared)]
+        for key in sorted(keys):
+            root = storage/key
+            if root.is_symlink() or not root.is_dir():
+                continue
+            # Selection runs once. Normal restore still checks the manifest,
+            # profile, device UUID and driver checksum before using a cache.
+            for home in (root/'r73').glob('*'):
+                if home.is_symlink() or not re.fullmatch('[0-9a-f]{64}',home.name):
+                    continue
+                for ref,rank in [('active',4),('previous',3),('resume196',2)]:
+                    try:
+                        gen=(home/ref).read_text().strip()
+                        if not re.fullmatch('gen-[a-z0-9_]+',gen):
+                            continue
+                        path=home/gen
+                        if path.is_symlink() or (path/'failed').exists() or (path/'booting').exists():
+                            continue
+                        title=(path/'title').read_text().strip()
+                        folder=recipes(path,title)
+                        data=(folder/'profile.bin').read_bytes()
+                        manifest=json.loads((path/'manifest').read_text())
+                        if (len(data)==144 and data[38:102]==key.encode() and
+                                manifest['profile_id']==home.name and
+                                manifest['slot']['profile']==hashlib.sha256(data).hexdigest() and
+                                any((folder/'driver-v1').glob('*/0.bin'))):
+                            choices.append((rank,int(manifest['count']),key))
+                    except (OSError,ValueError,KeyError,TypeError):
+                        continue
+            for title in SUPPORTED:
+                folder=recipes(root,title)
+                if (folder/'profile.bin').is_file():
+                    choices.append((1,sum(1 for _ in folder.glob('*.key')),key))
+                if (root/'incoming174'/title/'selected').is_file():
+                    choices.append((1,1,key))
+        selected=max(choices)[2]
+        if (storage/selected).is_symlink():
+            raise ValueError('invalid shared cache path')
+        (storage/selected).mkdir(exist_ok=True)
+        atomic(marker,selected)
+        print('GOW232 shared bucket',selected,'existing recipes',max(choices)[1],file=sys.stderr)
+        return selected
+
+
 def main():
+    if sys.argv[1]=='shared232':
+        print(shared232(Path(sys.argv[2]),sys.argv[3],sys.argv[4]))
+        return
     if sys.argv[1] == 'seed173':
         from prepare import read_sfo
         game, root, *paths = map(Path, sys.argv[2:])
@@ -547,6 +626,10 @@ def main():
     legacy = Path(root)
     options = [os.getenv(k,'') for k in ('GOW111_NO_TAA','GOW62_ANISO_CAP',
                'GOW62_MIP_BIAS','GOW2018_SINGLE_MIP','GOW2018_HDR_PIPELINE')]
+    # Low mode switches the TAA algorithm. Its width and height are runtime
+    # parameters, so keep the old 720p name for the whole low-mode family.
+    if options[0]:
+        options[0]='1280x720'
     # Keep existing US profiles. EU updates must never restore US pipelines.
     if title != TITLE:
         options.append(sfo.get('APP_VER', ''))

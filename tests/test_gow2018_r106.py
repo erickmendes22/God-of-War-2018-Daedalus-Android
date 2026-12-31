@@ -14,14 +14,16 @@ class R106(unittest.TestCase):
                          GOW3_VULKAN_DRIVER=str(so),action=action,level=level)
                 return subprocess.check_output(['sh','-eu','-c','getprop(){ echo build; }\n'+block+
                     '\necho "$GOW3_GPU_USER_DIR|$MESA_SHADER_CACHE_DIR"'],env=env,text=True).splitlines()[-1]
-            cases=['540p','720p','1080p','fsr720q','fsr720b','fsr720e','fsr720p','fsr1080q','fsr1080p']
+            cases=['360p','480p','native','gsr720u','gsr720q','gsr720p','gsr1080q','gsr1080p','540p','720p','1080p','fsr720q','fsr720b','fsr720e','fsr720p','fsr1080q','fsr1080p']
             keys=set()
+            by_driver={}
             for mode in cases:
                 for driver in ['system','custom','gen8','adreno7xx']:
                     key=run(mode,driver)
                     self.assertEqual(key,run(mode,driver,'precompile'))
-                    self.assertNotIn(key,keys)
+                    self.assertEqual(key,by_driver.setdefault(driver,key))
                     keys.add(key)
+            self.assertEqual(len(keys),4)
             self.assertNotIn(run('720p',level='1'),keys)
             so.write_bytes(b'second')
             self.assertNotIn(run('720p'),keys)

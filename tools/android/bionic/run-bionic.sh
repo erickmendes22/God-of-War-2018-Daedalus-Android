@@ -70,7 +70,7 @@ case "$selection" in
         resolution="fsr${selection#gsr}" ;;
 esac
 # GSR2 Quality uses the 854x480 input path. Keep the public preset
-# for diagnostics and cache identity, including migrated Android settings.
+# for diagnostics and viewport selection, including migrated Android settings.
 case "$selection" in
     gsr720u) resolution=fsr720q ;;
     gsr720q) resolution=fsr720b ;;
@@ -232,11 +232,14 @@ if [ "$action" = game ] || [ "$action" = precompile ]; then
             identity="$turnip-${driver_key:-bundled}-$identity"
         fi
     fi
-    # Old native pipelines were compiled without the resolution-specific fixes.
-    case "$selection" in 360p|480p|540p) identity="$identity-viewport129" ;; esac
+    # Viewport settings still drive rendering, never the persistent pipeline identity.
     identity="$identity-gow131-ubo${GOW3_UBO:-2}"
-    key=$(printf '%s\n' "$identity" "${selection:-720p}" "${resolution:-720p}" "${GOW3_OUTPUT_RES:-native}" "${level:-0}" | sha256sum)
-    key=${key%% *}
+    if [ -f "${base:-}/scripts/gow_r73.py" ] && [ -x "${python:-}" ]; then
+        key=$("$python" "$base/scripts/gow_r73.py" shared232 "$files/gpu-r106" "$identity" "${level:-0}") || exit 2
+    else
+        key=$(printf '%s\n' "$identity" multi232 "${level:-0}" | sha256sum)
+        key=${key%% *}
+    fi
     [ "${#key}" = 64 ] || exit 2
     export GOW131_CACHE_ID="$key" GOW229_PRESET="${selection:-720p}" GOW229_INTERNAL="${resolution:-720p}"
     root106="$files/gpu-r106/$key"
