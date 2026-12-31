@@ -287,3 +287,368 @@
 +    bool direct252{};
      Pipeline::DescriptorWrites set_writes;
      Shader::PushData push_data;
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -609,6 +609,8 @@
+ /// fixed storage (no allocation per command) and run in order on the recording thread.
+ class RecordChunk {
+ public:
++    // Only the producer's private tail may be extended.
++    void* indexed255{};
+     static constexpr size_t Capacity = 128 * 1024;
+ 
+     /// Returns false (and leaves `func` untouched) when the chunk has no room.
+@@ -626,6 +628,7 @@
+         } else {
+             first = command;
+         }
++        indexed255 = nullptr;
+         last = command;
+         used = offset + sizeof(Command);
+         PrefetchAhead();
+@@ -650,6 +653,7 @@
+             command->~CommandBase();
+             command = next;
+         }
++        indexed255 = nullptr;
+         first = last = nullptr;
+         used = 0;
+     }
+@@ -817,6 +821,14 @@
+     }
+ 
+     // Reserve once for a complete payload and its following command.
++    void*& IndexedTail255() { return CurrentChunk().indexed255; }
++    void InvalidateRows255() {
++        gow_bound=nullptr;
++        gow_index=nullptr;
++        desc59.clear();
++        push59.clear();
++    }
++
+     void* AllocatePacket125(size_t bytes, size_t alignment) {
+         ReserveRecordData(bytes + alignment);
+         if (!IsRecordingDeferred()) return nullptr;
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.h
+@@ -48,6 +48,19 @@
+         return vk13_features.pipelineCreationCacheControl;
+     }
+ 
++    bool FirstInstance255() const { return features.drawIndirectFirstInstance; }
++    u32 RowWidth255(u32 base,u32 vs,u32 storage) const {
++        const auto& l=properties.limits;
++        if (!features.multiDrawIndirect || !vk11_features.shaderDrawParameters ||
++            !features.shaderStorageBufferArrayDynamicIndexing) return 0;
++        for (u32 n : {4u,2u}) {
++            const u32 rows=n*(vs+1);
++            if (n<=l.maxDrawIndirectCount && rows+base<=MaxPushDescriptors() &&
++                rows<=l.maxPerStageDescriptorStorageBuffers && rows<=l.maxPerStageResources &&
++                storage-vs+rows<=l.maxDescriptorSetStorageBuffers) return n;
++        }
++        return 0;
++    }
+     bool SupportsZeroFG() const {
+         return properties.apiVersion >= VK_API_VERSION_1_3 &&
+                vk13_features.synchronization2 && features.shaderStorageImageExtendedFormats;
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_instance.cpp
+@@ -555,6 +555,7 @@
+                 .dualSrcBlend = features.dualSrcBlend,
+                 .logicOp = features.logicOp,
+                 .multiDrawIndirect = features.multiDrawIndirect,
++                .drawIndirectFirstInstance = features.drawIndirectFirstInstance,
+                 .depthClamp = features.depthClamp,
+                 .depthBiasClamp = features.depthBiasClamp,
+                 .fillModeNonSolid = features.fillModeNonSolid,
+@@ -572,6 +573,7 @@
+                 .shaderStorageImageWriteWithoutFormat =
+                     features.shaderStorageImageWriteWithoutFormat,
+                 .shaderSampledImageArrayDynamicIndexing = features.shaderSampledImageArrayDynamicIndexing,
++                .shaderStorageBufferArrayDynamicIndexing = features.shaderStorageBufferArrayDynamicIndexing,
+                 .shaderClipDistance = features.shaderClipDistance,
+                 .shaderFloat64 = features.shaderFloat64,
+                 .shaderInt64 = features.shaderInt64,
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -139,6 +139,12 @@
+             return ticket137;
+         return {};
+     }
++    bool Ready255() const { return ready255.load(std::memory_order_acquire); }
++    vk::Pipeline Handle255() const { return *pipeline255; }
++    vk::PipelineLayout Layout255() const { return *layout255; }
++    u32 Width255() const { return width255; }
++    u32 Base255() const { return base255; }
++    const auto& Defs255() const { return push_layout61; }
+     vk::Pipeline Single59(bool eligible) const noexcept {
+         AwaitDriver137();
+         if (!variant167.Ready(eligible)) return {};
+@@ -168,6 +174,11 @@
+     std::array<u16, MaxShaderStages> uniform_buffer_masks{};
+     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
+     vk::UniquePipeline square_pipeline, single59;
++    std::atomic<bool> ready255{false};
++    u32 base255{},width255{};
++    vk::UniqueDescriptorSetLayout set255;
++    vk::UniquePipelineLayout layout255;
++    vk::UniquePipeline pipeline255;
+ };
+ 
+ struct ClipDistanceShaderKey {
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -26,6 +26,7 @@
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ 
+ #include "gow59_vertex.h"
++#include "gow255_rows.h"
+ #include "gow116_pair.h"
+ #include "gow170_library.h"
+ #include "gow181_incremental.h"
+@@ -644,6 +645,75 @@
+         ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
+                    vk::to_string(pipeline_result));
+         pipeline = std::move(pipe);
++        // Never serialize a row pipeline under a normal recipe or binary key.
++        if (!variant_only && !needs_square_pass && !Gow180::optional && Direct252() &&
++            ((vs_hash==0x43139654 && !ps_hash && !key.num_color_attachments && shader_stages.size()==1) ||
++             ((vs_hash==0x41a05242 || vs_hash==0x719ac81d) && ps_hash &&
++              key.num_color_attachments==5 && shader_stages.size()==2)) &&
++            shader_stages.front().stage==vk::ShaderStageFlagBits::eVertex) {
++            const auto create255=[&]() {
++                const u32 n=u32(push_layout61.size());
++                if (!n || n>48) return;
++                u32 base=n, storage=0;
++                for (u32 i=0;i<n;i++) {
++                    const auto& d=push_layout61[i];
++                    if (d[0]!=i || d[2]!=1) return;
++                    if (d[3]==u32(vk::ShaderStageFlagBits::eVertex)) {
++                        base=std::min(base,i);
++                        if (d[1]!=7) return;
++                    } else if (base!=n || d[3]!=u32(vk::ShaderStageFlagBits::eFragment)) return;
++                    storage+=d[1]==7;
++                }
++                if ((vs_hash==0x43139654 && (base || n!=5)) || base==n || n-base>8) return;
++                const u32 width=instance.RowWidth255(base,n-base,storage);
++                if (!width) return;
++                auto words=Gow59V::lookup(device,shader_stages.front().module,vs_hash);
++                if (words.empty()) return;
++                if (!ps_hash) Gow57::depth110(words,vs_hash);
++                auto rows=Gow255::Rows(words,base,n,width);
++                if (rows.empty()) return;
++                std::array<vk::DescriptorSetLayoutBinding,49> defs{};
++                for (u32 i=0;i<=n;i++) {
++                    auto& d=defs[i]; d.binding=i;
++                    d.descriptorType=i>=base ? vk::DescriptorType::eStorageBuffer :
++                        static_cast<vk::DescriptorType>(push_layout61[i][1]);
++                    d.descriptorCount=i>=base ? width : 1u;
++                    d.stageFlags=i>=base ? vk::ShaderStageFlagBits::eVertex :
++                                           vk::ShaderStageFlagBits::eFragment;
++                }
++                const vk::DescriptorSetLayoutCreateInfo ci{
++                    .flags=vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
++                    .bindingCount=n+1,.pBindings=defs.data()};
++                auto set=device.createDescriptorSetLayoutUnique(ci);
++                if(set.result!=vk::Result::eSuccess)return;
++                const auto raw=*set.value;
++                const vk::PushConstantRange push{.stageFlags=AllGraphicsStageBits,
++                    .offset=0,.size=sizeof(Shader::PushData)};
++                const vk::PipelineLayoutCreateInfo li{.setLayoutCount=1,.pSetLayouts=&raw,
++                    .pushConstantRangeCount=1,.pPushConstantRanges=&push};
++                auto layout=device.createPipelineLayoutUnique(li);
++                if(layout.result!=vk::Result::eSuccess)return;
++                const vk::ShaderModuleCreateInfo sm{.codeSize=rows.size()*4,.pCode=rows.data()};
++                auto mod=device.createShaderModuleUnique(sm);
++                if(mod.result!=vk::Result::eSuccess)return;
++                auto stages255=shader_stages;
++                stages255.front().module=*mod.value;
++                auto info255=pipeline_info;
++                info255.pStages=stages255.data();
++                info255.layout=*layout.value;
++                auto result=device.createGraphicsPipelineUnique(pipeline_cache,info255);
++                std::fprintf(stderr,"GOW255 build vs=%llx base=%u width=%u result=%d\n",
++                    (unsigned long long)vs_hash,base,width,int(result.result));
++                if(result.result!=vk::Result::eSuccess)return;
++                set255=std::move(set.value);
++                layout255=std::move(layout.value);
++                pipeline255=std::move(result.value);
++                base255=base;width255=width;
++                ready255.store(true,std::memory_order_release);
++            };
++            create255();
++        }
++
+         if (pair59 && !single59) {
+             // Do not issue a speculative coarse variant after the base had to
+             // retry without VRS. Keep the existing retry state in that case.
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1644,6 +1644,81 @@
+ }
+ } // namespace Gow93
+ 
++// A chunk owns every CPU descriptor until VkRecorder consumes it. Only
++// the coherent stream holds the 128-byte rows and the indexed draw ABI.
++struct Batch255 {
++    struct Args {u32 count,instances,first; s32 base; u32 instance;};
++    static_assert(sizeof(Args)==20 && sizeof(Shader::PushData)==128);
++    const GraphicsPipeline* pipeline;
++    vk::Buffer ib;
++    vk::IndexType type;
++    u64 tick;
++    vk::Buffer stream;
++    u64 offset,stride;
++    u32 count{};
++    // The producer places (base + 4*(VS buffers + 1)) descriptor slots
++    // after the batch. Fragment descriptors are shared and checked exactly.
++    struct Slot { vk::DescriptorBufferInfo buf; vk::DescriptorImageInfo img; };
++    Slot* slots{};
++    Shader::PushData push;
++    bool Resources(const auto& buffers,const auto& images,const Shader::PushData& p) {
++        u32 b=0,t=0;
++        const u32 base=pipeline->Base255();
++        const auto& defs=pipeline->Defs255();
++        if (base && count && std::memcmp(&push,&p,sizeof(p))) return false;
++        for (u32 i=0;i<base;i++) {
++            if (defs[i][1]>=6) {
++                if (count && !(slots[i].buf==buffers[b])) return false;
++                if (!count) slots[i].buf=buffers[b];
++                ++b;
++            } else {
++                if (count && !(slots[i].img==images[t])) return false;
++                if (!count) slots[i].img=images[t];
++                ++t;
++            }
++        }
++        const u32 width=pipeline->Width255();
++        const u32 vs=u32(defs.size())-base;
++        if (b+vs!=buffers.size() || t!=images.size()) return false;
++        for (u32 i=0;i<vs;i++) slots[base+i*width+count].buf=buffers[b+i];
++        auto& pc=slots[base+vs*width+count].buf;
++        pc.buffer=stream;pc.offset=offset+count*stride;pc.range=sizeof(p);
++        if(!count)push=p;
++        return true;
++    }
++    void Add(u8* mapped,Args args,const Shader::PushData& p) {
++        std::memcpy(mapped+offset+stride*count,&p,sizeof(p));
++        std::memcpy(mapped+offset+stride*pipeline->Width255()+count*sizeof(Args),&args,sizeof(args));
++        ++count;
++    }
++    void Emit(vk::CommandBuffer cmd) const {
++        const auto& defs=pipeline->Defs255();
++        const u32 base=pipeline->Base255(),width=pipeline->Width255();
++        std::array<vk::WriteDescriptorSet,49> writes{};
++        std::array<vk::DescriptorBufferInfo,36> rows;
++        for(u32 i=0;i<=defs.size();++i) {
++            auto& w=writes[i];w.dstBinding=i;
++            if(i<base){
++                w.descriptorType=static_cast<vk::DescriptorType>(defs[i][1]);w.descriptorCount=1;
++                if (defs[i][1]>=6)w.pBufferInfo=&slots[i].buf;
++                else w.pImageInfo=&slots[i].img;
++            }else{
++                const u32 j=(i-base)*width;
++                for(u32 k=0;k<width;k++)
++                    rows[j+k]=slots[base+j+(k<count?k:0)].buf;
++                w.descriptorType=vk::DescriptorType::eStorageBuffer;
++                w.descriptorCount=width;w.pBufferInfo=rows.data()+j;
++            }
++        }
++        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics,pipeline->Handle255());
++        cmd.bindIndexBuffer(ib,0,type);
++        if(base)cmd.pushConstants(pipeline->Layout255(),AllGraphicsStageBits,0,sizeof(push),&push);
++        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics,pipeline->Layout255(),0,
++            vk::ArrayProxy<const vk::WriteDescriptorSet>(u32(defs.size()+1),writes.data()));
++        cmd.drawIndexedIndirect(stream,offset+stride*width,count,sizeof(Args));
++    }
++};
++
+ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
+                             bool is_indexed, u32 index_offset, const DrawPredication& pred) {
+     if (DrawPipe::OnStageB()) {
+@@ -1713,7 +1788,9 @@
+         }
+     }
+     EmitVertexBuffers();
+-    if (is_indexed) {
++    const bool deferIndex255=is_indexed && direct252 && pipeline->Ready255() &&
++                             scheduler.IsRecordingDeferred() && !FrameCapture::Active();
++    if (is_indexed && !deferIndex255) {
+         EmitIndexBuffer();
+     }
+ 
+@@ -1837,7 +1914,7 @@
+     scheduler.BeginRendering(state);
+     // R60: BeginRendering may invalidate R59F's descriptor/push cache.
+     // Bind after that transition so the first draw seeds the correct scope.
+-    pipeline->BindResources(set_writes, push_data, direct252,
++    if (!deferIndex255) pipeline->BindResources(set_writes, push_data, direct252,
+         {buffer_infos.data(), buffer_infos.size()}, {image_infos.data(), image_infos.size()});
+ 
+     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
+@@ -1912,6 +1989,65 @@
+         }
+         detail49->Open(row59);
+     }
++    // No intervening Record, buffer barrier, viewport change or rendering
++    // transition may cross this boundary. All normal hazard checks ran above.
++    bool rowsRecorded255=false;
++    if (deferIndex255 && !skip92 && !zpass_query && !pred.predicated && !visible92 &&
++        !ticket137.valid() && !square && !detail49 && !sampled59 && !probe17.trace &&
++        !FrameCapture::Active() && !motion_draw && num_instances==1 && num_indices &&
++        (!first_instance || (instance.FirstInstance255() && !vertex_binds.num_buffers)) && index_bind.handle &&
++        scheduler.IsRecordingDeferred() && ReadOnly92(pipeline)) {
++        auto& stream=buffer_cache.GetStreamBuffer();
++        const u32 step=index_bind.type==vk::IndexType::eUint16?2u:4u;
++        const u64 first=index_bind.offset/step;
++        static thread_local u64 tested255{},saved255{},groups255{},fallback255{};
++        if (first+num_indices<=0xffffffffull && index_bind.offset%step==0 &&
++            stream.is_coherent && !stream.mapped_data.empty()) {
++            auto* batch=static_cast<Batch255*>(scheduler.IndexedTail255());
++            const u32 width=pipeline->Width255();
++            const Batch255::Args args{num_indices,1,u32(first),s32(first_vertex),first_instance};
++            if(batch && batch->pipeline==pipeline && batch->ib==index_bind.handle &&
++               batch->type==index_bind.type && batch->tick==scheduler.CurrentTick() &&
++               batch->count<width && batch->Resources(buffer_infos,image_infos,push_data)) {
++                batch->Add(stream.mapped_data.data(),args,push_data);
++                scheduler.InvalidateRows255();
++                ++saved255;
++                rowsRecorded255=true;
++            }else{
++                const u64 stride=std::max<u64>(128,instance.StorageMinAlignment());
++                const u32 base=pipeline->Base255();
++                const u32 slots=base+width*(u32(pipeline->Defs255().size())-base+1);
++                const auto pos=stream.Reserve(width*(stride+sizeof(Batch255::Args)),stride,false);
++                if(pos){
++                    auto* mem=scheduler.AllocatePacket125(sizeof(Batch255)+slots*sizeof(Batch255::Slot),alignof(Batch255));
++                    if(mem){
++                        auto* item=new(mem) Batch255{pipeline,index_bind.handle,index_bind.type,
++                            scheduler.CurrentTick(),stream.Handle(),*pos,stride};
++                        item->slots=new(item+1) Batch255::Slot[slots];
++                        if(item->Resources(buffer_infos,image_infos,push_data)){
++                            item->Add(stream.mapped_data.data(),args,push_data);
++                            scheduler.Record([item](vk::CommandBuffer cmd){item->Emit(cmd);});
++                            scheduler.IndexedTail255()=item;
++                            scheduler.InvalidateRows255();
++                            ++groups255;
++                            rowsRecorded255=true;
++                        }
++                    }
++                }
++            }
++        }
++        fallback255+=!rowsRecorded255;
++        if ((++tested255 & 8191)==1)
++            std::fprintf(stderr,"GOW255 draws=%llu groups=%llu savedCalls=%llu directFallback=%llu\n",
++                (unsigned long long)tested255,(unsigned long long)groups255,
++                (unsigned long long)saved255,(unsigned long long)fallback255);
++    }
++    if (!rowsRecorded255 && deferIndex255) {
++        EmitIndexBuffer();
++        pipeline->BindResources(set_writes,push_data,direct252,
++            {buffer_infos.data(),buffer_infos.size()},{image_infos.data(),image_infos.size()});
++    }
++    if (!rowsRecorded255)
+     scheduler.Record([=, this](vk::CommandBuffer cmdbuf) {
+         const auto draw = [&] {
+             if (skip92) return;

@@ -1153,14 +1153,13 @@ typedef struct { uint64_t generation; uintptr_t start, end; int kind; } CachedRe
 // The producer clamps guest constants and then copies them. Keep a direct
 // index for both operations. Never turn a multi-VMA prefix into one region.
 static __thread CachedRegion region_cache[8];
-static __thread CachedRegion region_index132[256];
+static __thread CachedRegion region_index132[1024];
 static __thread unsigned region_cache_next;
 static inline CachedRegion *region_slot132(uintptr_t address) {
     const uintptr_t k=address>>15;
-    return &region_index132[(k ^ (k>>8) ^ (k>>16)) & 255];
+    return &region_index132[(k ^ (k>>10) ^ (k>>20)) & 1023];
 }
-static inline __attribute__((always_inline)) const CachedRegion *cached_region(uintptr_t address) {
-    const uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+static inline __attribute__((always_inline)) const CachedRegion *cached_at255(uintptr_t address, uint64_t generation) {
     if (generation & 1) return NULL;
     CachedRegion *slot=region_slot132(address);
     if (slot->generation==generation && address>=slot->start && address<slot->end)
@@ -1174,6 +1173,9 @@ static inline __attribute__((always_inline)) const CachedRegion *cached_region(u
     }
     return NULL;
 }
+static inline __attribute__((always_inline)) const CachedRegion *cached_region(uintptr_t address) {
+    return cached_at255(address,__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE));
+}
 /* Called under the read lock after a lookup of address. */
 static void cache_region(size_t i, uintptr_t address) {
     uint64_t generation=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
@@ -1184,11 +1186,8 @@ static void cache_region(size_t i, uintptr_t address) {
 }
 /* Mapped length from address, up to size, across adjacent mappings. */
 uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
-    const CachedRegion *c=(runtime_disabled_optimizations & 1) ? NULL : cached_region(address);
-    if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
-    /* Keep the original eight-entry lookup for small hot sets. A descriptor
-     * may span several adjacent mappings. Cache only the verified mapped
-     * prefix, never its protection, backing, or a negative result. */
+    /* R255: large read-only windows often span multiple mappings. Retain
+     * the same epoch and a verified contiguous prefix, never page state. */
     typedef struct { uint64_t generation; uintptr_t start, end; } Prefix;
     static __thread Prefix prefixes[256];
     const uintptr_t key=address >> 14;
@@ -1196,6 +1195,8 @@ uint64_t runtime_memory_clamp(uintptr_t address, uint64_t size) {
     const int enabled=!(runtime_disabled_optimizations & 1);
     if (enabled) {
         uint64_t epoch=__atomic_load_n(&table_generation,__ATOMIC_ACQUIRE);
+        const CachedRegion *c=cached_at255(address,epoch);
+        if (c && c->kind!=KIND_RESERVED && size<=c->end-address) return size;
         if (!(epoch & 1) && slot->generation==epoch && slot->start<=address &&
             address<slot->end && size<=slot->end-address) return size;
     }

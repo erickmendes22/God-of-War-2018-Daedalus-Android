@@ -236,6 +236,11 @@ public:
                 return true;
             }
             size_t i = first_word + 1;
+            // R255. Inspect the current dirty words on every request.
+            // Do not memoize a clean range across guest writes or aliases.
+            for (; i + 4 <= last_word; i += 4) {
+                if (data[i] | data[i+1] | data[i+2] | data[i+3]) return true;
+            }
             for (; i < last_word; ++i) {
                 if (data[i]) {
                     return true;
