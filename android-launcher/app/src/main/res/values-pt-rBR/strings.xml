@@ -289,4 +289,7 @@
     <string name="failure_partial">Só parte do cache de shaders ficou pronta. Entre em uma cena e tente novamente.</string>
     <string name="failure_empty">Nenhum cache compatível foi encontrado. Inicie o jogo primeiro para registrar os pipelines.</string>
     <string name="failure_storage_wad">Acesso negado a R_System.wad. Confira a permissão de armazenamento das pastas do jogo e da atualização.</string>
+    <string name="param_option_40" translatable="false">40</string>
+    <string name="param_option_45" translatable="false">45</string>
+    <string name="param_option_90" translatable="false">90</string>
 </resources>
