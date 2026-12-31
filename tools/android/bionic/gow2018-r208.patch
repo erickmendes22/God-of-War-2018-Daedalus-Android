@@ -783,7 +783,7 @@ index 01279d9..96e2c16 100644
 -            ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias,
 +        const auto vk_sampler = texture_cache.GetLockedSampler210(
 +            batch210, ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias,
-             material204 && stage.sw_stage == Shader::SwStage::Fragment && !sampler.is_depth);
+             stage.sw_stage == Shader::SwStage::Fragment && !sampler.is_depth ? material204 : Gow62::Material::Ordinary);
          image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
          auto& set_write = set_writes[write_index++];
 @@ -3818,6 +3904,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
@@ -1014,14 +1014,14 @@ index 6affbdf..6fe9600 100644
 @@ -1505,12 +1505,19 @@ void TextureCache::RefreshImage(Image& image) {
  vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                       AmdGpu::BorderColorBuffer border_color_base,
-                                      const bool is_depth, float extra_lod_bias, bool material204) {
+                                      const bool is_depth, float extra_lod_bias, Gow62::Material material204) {
 +    auto batch=LockSamplers210();
 +    return GetLockedSampler210(batch,sampler,border_color_base,is_depth,extra_lod_bias,material204);
 +}
 +
 +vk::Sampler TextureCache::GetLockedSampler210(const std::unique_lock<std::mutex>& batch,
 +        const AmdGpu::Sampler& sampler,AmdGpu::BorderColorBuffer border_color_base,
-+        bool is_depth,float extra_lod_bias,bool material204) {
++        bool is_depth,float extra_lod_bias,Gow62::Material material204) {
 +    ASSERT(batch.mutex()==&samplers_mutex && batch.owns_lock());
      // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
      const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)),
@@ -1043,10 +1043,10 @@ index 56143fc..039b1f7 100644
 +    [[nodiscard]] auto LockSamplers210() { return std::unique_lock{samplers_mutex}; }
 +    [[nodiscard]] vk::Sampler GetLockedSampler210(const std::unique_lock<std::mutex>& lock,
 +        const AmdGpu::Sampler& sampler, AmdGpu::BorderColorBuffer border_color_base,
-+        bool is_depth,float extra_lod_bias,bool material204);
++        bool is_depth,float extra_lod_bias,Gow62::Material material204);
      [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
                                           AmdGpu::BorderColorBuffer border_color_base,
-                                          bool is_depth, float extra_lod_bias = 0.0f, bool material204 = false);
+                                          bool is_depth, float extra_lod_bias = 0.0f, Gow62::Material material204 = Gow62::Material::Ordinary);
 @@ -258,6 +262,8 @@ public:
          return slot_image_views[id];
      }

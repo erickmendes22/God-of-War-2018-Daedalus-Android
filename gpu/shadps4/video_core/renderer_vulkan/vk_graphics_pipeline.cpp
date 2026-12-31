@@ -67,6 +67,8 @@ GraphicsPipeline::GraphicsPipeline(
     // Classify once, outside DrawRec. No serialized key or shader changes.
     const auto* fs246 = infos[u32(Shader::SwStage::Fragment)];
     normal_layer246 = fs246 && Gow246::NormalLayer(fs246->pgm_hash);
+    const auto* vs247 = infos[u32(Shader::SwStage::Vertex)];
+    snow_terrain247 = fs246 && vs247 && Gow246::SnowTerrain(vs247->pgm_hash, fs246->pgm_hash);
 
     const vk::DescriptorSetLayout set_layout = *desc_layout;
     const vk::PipelineLayoutCreateInfo layout_info = {

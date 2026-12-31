@@ -2165,7 +2165,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
     static const bool filter204 = std::getenv("GOW2018_REQUIRE_PIPELINES") &&
                                   !std::getenv("GOW204_LEGACY_MIPS");
-    material204 = false;
+    material204 = Gow62::Material::Ordinary;
     sampler_lod_bias = 0.0f;
     if (!pipeline->IsCompute()) {
         const auto* graphics = static_cast<const GraphicsPipeline*>(pipeline);
@@ -2173,7 +2173,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         const bool gbuffer = (mask & 31) == 31 && db_desc.first && cb_descs[4].first;
         // Normal overlays write 1-3 colour targets. Preserve their original mip
         // interpolation without extending the upscaler's scene bias to them.
-        material204 = filter204 && (gbuffer || graphics->WritesNormalLayer());
+        if (filter204 && (gbuffer || graphics->WritesNormalLayer())) {
+            material204 = gbuffer && graphics->SnowTerrain() ? Gow62::Material::Snow
+                                                            : Gow62::Material::Surface;
+        }
         if (!Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias) &&
             std::popcount(mask & 0xff) >= 5 && (!upscaler->GowFsr() || gbuffer))
             sampler_lod_bias = upscaler->SceneMipBias();
@@ -3326,7 +3329,7 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
             prepared ? prepared->sampler_sharps[sampler_index] : sampler.GetSharp(stage);
         const auto vk_sampler = texture_cache.GetSampler(
             ssharp, Regs().ta_bc_base, sampler.is_depth, sampler.is_depth ? 0.0f : sampler_lod_bias,
-            material204 && stage.sw_stage == Shader::SwStage::Fragment && !sampler.is_depth);
+            stage.sw_stage == Shader::SwStage::Fragment && !sampler.is_depth ? material204 : Gow62::Material::Ordinary);
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;

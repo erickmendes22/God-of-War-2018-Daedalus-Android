@@ -106,9 +106,10 @@ public:
     }
 
 private:
-    bool normal_layer246{};
+    bool normal_layer246{}, snow_terrain247{};
 
 public:
+    bool SnowTerrain() const noexcept { return snow_terrain247; }
     bool WritesNormalLayer() const noexcept { return normal_layer246; }
 
     const GraphicsPipelineKey& GetGraphicsKey() const {

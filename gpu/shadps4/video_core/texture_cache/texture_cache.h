@@ -239,7 +239,7 @@ public:
     /// extra_lod_bias: gow3, added to the S#'s bias (reduced scene rendering).
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
                                          AmdGpu::BorderColorBuffer border_color_base,
-                                         bool is_depth, float extra_lod_bias = 0.0f, bool material204 = false);
+                                         bool is_depth, float extra_lod_bias = 0.0f, Gow62::Material material204 = Gow62::Material::Ordinary);
 
     /// Retrieves the image with the specified id.
     Image* TryGetImage(ImageId id, u64 uid) {

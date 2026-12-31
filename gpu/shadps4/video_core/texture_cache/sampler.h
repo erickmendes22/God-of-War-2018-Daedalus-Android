@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "gow62_sampler.h"
 
 #include "video_core/amdgpu/regs_texture.h"
 #include "video_core/amdgpu/resource.h"
@@ -17,7 +18,7 @@ class Sampler {
 public:
     explicit Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
                      const AmdGpu::BorderColorBuffer border_color_base, bool is_depth,
-                     float extra_lod_bias = 0.0f, bool material204 = false);
+                     float extra_lod_bias = 0.0f, Gow62::Material material204 = Gow62::Material::Ordinary);
     ~Sampler();
 
     Sampler(const Sampler&) = delete;

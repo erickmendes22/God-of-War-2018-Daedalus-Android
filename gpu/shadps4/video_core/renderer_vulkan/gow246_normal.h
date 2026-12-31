@@ -3,6 +3,12 @@
 #include <cstdint>
 
 namespace Gow246 {
+// Captured on both 01.35 and 01.36. These opaque terrain programs read
+// the snow deformation surface before the normal overlays are drawn.
+constexpr bool SnowTerrain(std::uint64_t vertex, std::uint64_t fragment) {
+    return vertex == 0xa1251b73 && (fragment == 0xcc708208 || fragment == 0x485ba233);
+}
+
 // Fragment programs observed writing the packed normal attachment after
 // b60e605c and before lighting. The same decal VS also draws colour-only
 // layers, so matching on vertex program or target count alone is unsafe.

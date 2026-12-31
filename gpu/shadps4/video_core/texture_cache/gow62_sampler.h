@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstring>
 namespace Gow62 {
+// Values form part of the in-memory sampler key. Preserve the existing
+// ordinary and G-buffer keys when the same descriptor is used by terrain.
+enum class Material : unsigned char { Ordinary, Surface, Snow };
 inline bool single_mip(bool enabled, bool depth, bool anisotropic, bool normalized,
                        bool blend, bool linear_min, bool linear_mip, float low, float high) {
     return enabled && !depth && !anisotropic && normalized && blend &&
@@ -21,6 +24,18 @@ inline Material204 filter204(bool mrt, bool linear, bool game_aniso, bool enable
     const bool lost_aniso = protect && game_aniso && !enabled_aniso;
     const float bias = guest_bias + scene_bias + menu_bias;
     return {protect, lost_aniso ? std::max(0.0f, bias) : bias};
+}
+// Terrain normals are evaluated before lighting. Preserve the requested
+// coarser mip setting even when the scene bias is negative. Bound the
+// minimum footprint to sqrt(2) texels, without adding a new sampling pass.
+inline Material204 filter247(Material kind, bool linear, bool game_aniso, bool enabled_aniso,
+                             float guest, float scene, float applied_menu, float requested_menu) {
+    auto result = filter204(kind != Material::Ordinary, linear, game_aniso, enabled_aniso,
+                            guest, scene, applied_menu);
+    if (kind == Material::Snow && linear && !enabled_aniso) {
+        result.bias = std::max({result.bias, 0.5f, guest + requested_menu});
+    }
+    return result;
 }
 inline float aniso_cap(const char* v) {
     if (!v) return 0;

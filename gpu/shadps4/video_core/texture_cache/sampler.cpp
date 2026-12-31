@@ -13,7 +13,7 @@
 namespace VideoCore {
 
 Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
-                 const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth, float extra_lod_bias, bool material204) {
+                 const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth, float extra_lod_bias, Gow62::Material material204) {
     using namespace Vulkan;
     const bool game_anisotropy = AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
                                  AmdGpu::IsAnisoFilter(sampler.xy_min_filter);
@@ -46,8 +46,14 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
         sampler.xy_min_filter.Value() == AmdGpu::Filter::AnisoLinear,
         sampler.mip_filter.Value() == AmdGpu::MipFilter::Linear, sampler.MinLod(), sampler.MaxLod());
     const float lod62 = eligible62 && !material ? bias62 : 0.0f;
-    const auto filter = Gow62::filter204(material204, linear204, game_anisotropy,
-        anisotropy_enable, sampler.LodBias(), extra_lod_bias, lod62);
+    const auto filter = Gow62::filter247(material204, linear204, game_anisotropy,
+        anisotropy_enable, sampler.LodBias(), extra_lod_bias, lod62, bias62);
+    if (material204 == Gow62::Material::Snow && linear204) {
+        static thread_local unsigned terrain_logs{};
+        if (terrain_logs++ < 4)
+            std::fprintf(stderr, "GOW247 terrain guest=%.2f scene=%.2f menu=%.2f effective=%.2f\n",
+                         sampler.LodBias(), extra_lod_bias, bias62, filter.bias);
+    }
     const bool requestSingle = !material && mode && std::strcmp(mode, "1") == 0;
     const bool single = requestSingle && linear204 && !filter.keep_linear;
     if (filter.keep_linear && (requestSingle || filter.bias != sampler.LodBias()+extra_lod_bias+lod62)) {
