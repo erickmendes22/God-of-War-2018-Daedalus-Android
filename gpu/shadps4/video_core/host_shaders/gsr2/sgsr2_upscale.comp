@@ -281,6 +281,11 @@ void main()
     vec3 sboxvar = rectboxvar * boxsize;
     vec3 boxmin = rectboxcenter - sboxvar;
     vec3 boxmax = rectboxcenter + sboxvar;
+    // Subpixel specular highlights can alternate between adjacent texels.
+    // Reduce their temporal update only on flat, stationary surfaces. Keep
+    // the current neighbourhood clamp and reject history as usual on cuts.
+    float glint = clamp((rectboxmax.x - 0.80) * 8.0, 0.0, 1.0)
+                * clamp((rectboxmax.x - rectboxcenter.x - 0.15) * 5.0, 0.0, 1.0);
     rectboxmax = min(rectboxmax, boxmax);
     rectboxmin = max(rectboxmin, boxmin);
 
@@ -294,6 +299,8 @@ void main()
     ////blend color
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
     float alpha = clamp(Upsampledcw.w / alphasum + float(discardHistory), 0.0, 1.0);
+    if (!discardHistory && depthfactor < 0.01 && motion_viewport_len < 0.5)
+        alpha *= 1.0 - 0.6 * glint * (1.0 - 2.0 * motion_viewport_len);
     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
 
     imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, Wfactor));

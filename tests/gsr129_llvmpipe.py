@@ -184,6 +184,31 @@ for w, h, ow, oh in [(854,480,1280,720), (754,424,1280,720), (640,360,1280,720),
     store(0, a)
     im = run(7, 0, 0, (1, 1), 1)
     assert np.max(abs(im - [0, 1, 0, 1])) < 0.004
+    # Subpixel highlights on a flat stationary surface. Alternate their
+    # sampling phase while keeping reprojection and depth constant.
+    a[:] = 0
+    store(2, a)
+    a[:] = 0.5
+    store(1, a)
+    sparkle = []
+    for frame in range(9):
+        a[:] = [0.32, 0.42, 0.50, 1]
+        a[3::8, 3+frame%2::8] = [1, 1, 1, 1]
+        store(0, a)
+        tile = run(frame, 0, 0, (1, 1), int(frame==0))[16:144,16:144,:3]
+        sparkle.append(tile.copy())
+    delta = np.abs(sparkle[-1] - sparkle[-2])
+    # Upper bounds from the same fixture on R234, with rounding margin.
+    baseline = {(854,1280):.00111,(754,1280):.00058,(640,1280):.00033,
+                (960,1280):.00127,(960,1920):.00033,(1280,1920):.00129}
+    assert delta.mean() < .65 * baseline[w,ow], (w, ow, delta.mean())
+    assert .42 < sparkle[-1].mean() < .43 and sparkle[-1].max() > .55
+    # A disappearing highlight must leave no trail on a uniform surface.
+    a[:] = [0.32, 0.42, 0.50, 1]
+    store(0, a)
+    cleared = run(9, 0, 0, (1, 1), 0)
+    assert np.max(abs(cleared[:,:,:3] - [.32,.42,.50])) < .004
+    print("highlight delta",w,ow,delta.mean(),delta.max(),sparkle[-1].mean())
     if original is not None:
         rng = np.random.default_rng(156)
         candidate = programs[1]
