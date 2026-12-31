@@ -1,4 +1,4 @@
-"""God of War 01.35 US and EU. Patterns by illusion and TL431 (PS-Game-Patch,
+"""God of War US and EU, with a fingerprinted alternate executable. Patterns by illusion and TL431 (PS-Game-Patch,
 GodOfWar-Orbis.xml). Offsets below are guest RVAs checked against the linked image and ELF.
 Mapping, resolution, fog and shadows from Bachata S4 v0.2.8, GodOfWar2018.xml.
 https://github.com/JICA98/Bachata-S4/releases/tag/v0.2.8
@@ -39,6 +39,97 @@ EU_TITLES = frozenset(('CUSA07410', 'CUSA07411', 'CUSA07412'))
 TITLES = EU_TITLES | {'CUSA07408'}
 
 
+# The 0x1380 image has different code, tables and relocation targets. Never
+# translate by a global delta or select a layout solely from SFO metadata.
+ALT256 = 'cc535f306f087dfea9df09fb111ec79e38b0308cb5ac048e9cd374dc18c51c32'
+ALT_SCALES = {'1':(0xcb5e88,1.125),'2':(0xcb1c88,1.25),'3':(0xc86460,2.)}
+ALT_SURFACES = (0xe11650,0xe11670,0xe11690,0xe116b0)
+
+def lod256(level):
+    # Two bounded loops share the same input registers and row stride.
+    # Reuse their own space, return to their own test edx / jns. Keep the
+    # original culling, blend, streaming and submission routines intact.
+    a,b = 0x2f7002,0x2f7810
+    def rel(pc,target):
+        return struct.pack('<i',target-pc-5)
+    def entry(pc,continuation):
+        return b'\xe8'+rel(pc,a+10)+b'\xe9'+rel(pc+5,continuation)
+    x = entry(a,0x2f7117)
+    # edx = count, rax = end. Stop on the first matching threshold,
+    # reject the last row and check both draw ranges before advancing.
+    x += bytes.fromhex('89ca488d04b0ffca78184883e80cc5f82e0872f2ffc939ca74088b7808')
+    x += b'\xe9'+rel(a+len(x),b+10)+b'\xc3'
+    y = entry(b,0x2f7a1a)
+    y += bytes.fromhex('663b780a731e8b7814663b78167315c5f2590d')
+    y += struct.pack('<i',ALT_SCALES[level][0]-(b+len(y)+4))
+    y += bytes.fromhex('c5f25d480cc5f82e480c83daffc3')
+    yield a,bytes.fromhex('4889cf8d51ff488d44b0f448ffc7c5f82e080f83fd00000048ffcfffca4883c0f44883ff017fe7e9c40300006690'),x.ljust(46,b'\x90')
+    yield b,bytes.fromhex('4889cf8d51ff488d44b0f448ffc76690c5f82e080f83f001000048ffcfffca4883c0f44883ff017fe7e9c60200006690'),y.ljust(48,b'\x90')
+
+def adapt256(writes,model):
+    # Consume the validated options from plan(). Fail closed on any new
+    # option that has no explicit translation for this executable.
+    mapping = {
+        0xcd70d:(0xcd01d,None,None),
+        0x34cf43:(0x346765,'e8f66ffeff',None),
+        0x34d08f:(0x346968,'e8f36dfeff',None),
+        0x34d1d0:(0x346ae0,'e87b6cfeff',None),
+        # In this layout the fallthrough enables local shadows. Retain
+        # type 2 and the one-sun limit, or take the original no-shadow path.
+        0x31aac2:(0x3114ec,'83bd08f7ffff008b327e0583fe027430','8b3283fe02753983bd08f7ffff007f30'),
+        0x31a150:(0x3114e2,'7448','eb48'),
+        0x315d68:(0x30ac68,'c60551b0f70101','c60551b0f70100'),
+        0x34749c:(0x342382,None,None),
+        0x345b7d:(0x341221,None,None),
+        0x3111bc:(0x305a0f,None,None),
+        0x420e5d:(0x41cd9e,'8b059888e601',None),
+        0xfb0af:(0xf88bd,'c6053866220201','c6053866220200'),
+    }
+    for at,old,new in writes:
+        if at in (SITE,SITE-9):
+            # No call to the flip-rate PLT in this image. VideoOut starts
+            # at divisor 1. The launcher selects vblank and presentation cap.
+            continue
+        if at == 0xcec710:
+            w,h = new[:4],new[4:8]
+            yield 0x133a88,bytes.fromhex('41bd8007000041bf38040000'),b'\x41\xbd'+w+b'\x41\xbf'+h
+            for addr in (0x134001,0x1344e8,0x1363d9):
+                yield addr,old[:4],w
+        elif at in (0xe664d,0xe6604,0xe665d,0xe6671,0xe6667,0xe667b,0xe66de):
+            continue # consolidated r13d/r15d setup above
+        elif at in (0x10097e0,0x1009800,0x1009820,0x1009840):
+            yield ALT_SURFACES[(at-0x10097e0)//32],old,new
+        elif at == 0x2fd43d:
+            yield from lod256(model)
+        elif at in (0x2ffef8,0x2fc9bc):
+            continue # both dispatchers handled above, preserve the native fade
+        elif at in mapping:
+            addr,src,dst=mapping[at]
+            yield addr,bytes.fromhex(src) if src else old,bytes.fromhex(dst) if dst else new
+        else:
+            raise ValueError(f'Unmapped patch {at:#x}')
+
+def audit256(boot,start,elf,writes,model):
+    checks={0xc36f00:bytes.fromhex('ff256aa72100')}
+    if model!='0':
+        at,scale=ALT_SCALES[model]
+        checks[at]=struct.pack('<f',scale)
+        checks[0x2f7117]=bytes.fromhex('85d20f8967010000e9ce020000')
+        checks[0x2f7a1a]=bytes.fromhex('85d20f89b1fcffffe9dd000000')
+    last=0
+    for at,old,new in sorted(writes):
+        if at<last or not old or len(old)!=len(new):
+            raise ValueError(f'Invalid patch span {at:#x}')
+        checks[at]=old
+        last=at+len(old)
+    for at,expected in checks.items():
+        for f,base in ((boot,start),(elf,0x4000)):
+            f.seek(base+at)
+            if f.read(len(expected))!=expected:
+                raise ValueError(f'Incompatible executable at {at:#x}')
+    print(f'GOW256 layout=1380 checked={len(checks)} writes={len(writes)} fps=VideoOut',flush=True)
+
+
 def read_profile(game, out):
     # Never reuse a previous game's patch list after a rejected launch.
     (out / 'patches.bin').unlink(missing_ok=True)
@@ -51,6 +142,10 @@ def read_profile(game, out):
     if title not in TITLES:
         raise ValueError('Unsupported or missing TITLE_ID in param.sfo')
     print(f'GOW2018 profile title={title} APP_VER={version!r}', flush=True)
+    if version in ('01.00','1.00'):
+        path=game/'eboot.bin'
+        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==ALT256:
+            return title,'01.00'
     if version in ('01.35', '1.35'):
         return title, '01.35'
     # A merged update may advertise 01.36. Metadata alone must never
@@ -150,7 +245,7 @@ def verify(path, title='CUSA07408', *, with_digest=False):
         for chunk in iter(lambda: stream.read(1 << 20), b''):
             sha.update(chunk)
     digest = sha.hexdigest()
-    if title not in TITLES or (digest != SHA and title not in EU_TITLES):
+    if title not in TITLES or (digest not in (SHA,ALT256) and title not in EU_TITLES):
         raise ValueError(f'Unsupported eboot SHA-256 {digest} for {title}')
     print(f'GOW2018 eboot sha256={digest} reference={int(digest == SHA)}', flush=True)
     return (digest == SHA,digest) if with_digest else digest == SHA
@@ -158,7 +253,7 @@ def verify(path, title='CUSA07408', *, with_digest=False):
 SURFACES = {**MODES, '288p': (512,288), '240p': (427,240), '180p': (320,180)}
 
 def plan(fps, resolution, low, fog="0", shadows="all", reflections="auto", ssr="1", ao="1", dof="1", model="0"):
-    if fps not in ('30', '60') or resolution not in (*MODES, 'native') or low not in ('0','1'):
+    if fps not in ('30','40','45','60','90','120') or resolution not in (*MODES, 'native') or low not in ('0','1'):
         raise ValueError('Invalid GOW 2018 settings')
     if fog not in ('0','1') or shadows not in ('all','sun','off'):
         raise ValueError('Invalid fog or shadow mode')
@@ -172,7 +267,13 @@ def plan(fps, resolution, low, fog="0", shadows="all", reflections="auto", ssr="
     # by the internal viewport, including when the user picked a larger mirror.
     # The XML's 0x400000 load base is absent from G3PATCH2 offsets.
     yield 0xcd70d,struct.pack('<Q',0xfaaaa00000),struct.pack('<Q',0x3380000000)
-    if fps == '60':
+    # Setting flip rate 1 divides vblank by two. Keep the native 30
+    # path, unlock the others and pace them in VideoOut.
+    if fps in ('90','120'):
+        # Force rate=0 via the verified VideoOut call on the high-rate
+        # path, including when a previous mode selected a nonzero rate.
+        yield SITE-9,bytes.fromhex('0fb6f0'),bytes.fromhex('31f690')
+    elif fps != '30':
         yield SITE, CALL, bytes.fromhex('b800000000')
     if resolution in MODES:
         w,h = MODES[resolution]
@@ -235,7 +336,7 @@ def plan(fps, resolution, low, fog="0", shadows="all", reflections="auto", ssr="
         yield 0x3111bc,b'\x01',b'\x00'
         yield 0x420e5d,bytes.fromhex('8b0559810702'),bytes.fromhex('b80000803f90')
 
-def verify_link(boot,start):
+def verify_link(boot,start,alt=False):
     boot.seek(8)
     size,entry,ns,nr,nn,flags,*extra,nt = struct.unpack('<12Q',boot.read(96))
     if nt > 16 or nn > 65536 or nr > 1000000 or ns > 1024:
@@ -253,11 +354,14 @@ def verify_link(boot,start):
         if len(addresses)!=1 or None in addresses:
             raise ValueError('Inconsistent guest allocator bindings')
     relocs = boot.read(nr*32)
-    boot.seek(start+SITE)
-    call = boot.read(5)
-    if call != CALL:
-        raise ValueError('Unexpected flip-rate call')
-    plt = SITE+5+struct.unpack('<i',call[1:])[0]
+    if alt:
+        plt=0xc36f00
+    else:
+        boot.seek(start+SITE)
+        call = boot.read(5)
+        if call != CALL:
+            raise ValueError('Unexpected flip-rate call')
+        plt = SITE+5+struct.unpack('<i',call[1:])[0]
     boot.seek(start+plt)
     op,delta = struct.unpack('<2si',boot.read(6))
     slot = plt+6+delta
@@ -276,7 +380,7 @@ def reflections_off92():
 def patch_catalog():
     """Derive the complete 1.35 signature set from the actual patch generators."""
     base = ('60', '720p', '1', '1')
-    sites = {}
+    sites = {SITE-9:bytes.fromhex('0fb6f0')}
     for mode in ('sun', 'off'):
         for at, original, _ in plan(*base, mode, 'auto', '0', '0', '0', '3'):
             if sites.setdefault(at, original) != original:
@@ -298,7 +402,7 @@ def patch_name(at):
     if at in (0x10097e0, 0x1009800, 0x1009820, 0x1009840):
         return 'refraction'
     return {
-        0xcd70d: 'memory-map', SITE: 'fps', 0x31aac2: 'sun-shadows',
+        0xcd70d: 'memory-map', SITE: 'fps', SITE-9: 'high-fps', 0x31aac2: 'sun-shadows',
         0x31a150: 'shadows-off', 0x315d68: 'ao', 0x34749c: 'ssr',
         0x345b7d: 'dof', 0x3111bc: 'taa', 0x420e5d: 'sharpness',
         0xfb0af: 'mirrors',
@@ -335,6 +439,9 @@ def build(game,out,fps,resolution,low,fog="0",shadows="all",reflections="auto", 
     target = out/'patches.bin'
     title, version = read_profile(game, out)
     reference,digest = verify(game/'eboot.bin', title, with_digest=True)
+    alt = digest == ALT256
+    if version=='01.00' and not alt:
+        raise ValueError('Base executable changed during verification')
     no_reflections = os.getenv('GOW92_NO_MIRRORS') == '1'
     if no_reflections:
         ssr = '0'
@@ -344,17 +451,22 @@ def build(game,out,fps,resolution,low,fog="0",shadows="all",reflections="auto", 
     with (out/'boot-linked.bin').open('rb') as boot, (out/'eboot.elf').open('rb') as elf:
         magic,size,entry = struct.unpack('<8sQQ',boot.read(24))
         start = boot.seek(0,2)-size
-        if magic != b'G3PROBE5' or entry != 0x19c0 or start <= 0:
+        if magic != b'G3PROBE5' or entry != (0x1380 if alt else 0x19c0) or start <= 0:
             raise ValueError('Wrong linked image')
-        diagnose(boot, start, elf, writes, model, reference and version == "01.35")
-        verify_link(boot,start)
+        if alt:
+            writes=list(adapt256(writes,model))
+            audit256(boot,start,elf,writes,model)
+        else:
+            diagnose(boot, start, elf, writes, model, reference and version == "01.35")
+        verify_link(boot,start,alt)
         writes.extend(ui138(game,title,version,digest,boot,start,elf))
         data = bytearray(struct.pack('<8sQQ',b'G3PATCH2',0,len(writes)))
         for at,old,new in writes:
             data.extend(struct.pack('<QQ',at,len(new))+new)
+    surface_sites = ALT_SURFACES if alt else (0x10097e0, 0x1009800, 0x1009820, 0x1009840)
     surfaces = {at: struct.unpack('<II', new) for at, _, new in writes
-                if at in (0x10097e0, 0x1009800, 0x1009820, 0x1009840)}
-    rw, rh = surfaces.get(0x1009800, (1920,1080))
+                if at in surface_sites}
+    rw, rh = surfaces.get(surface_sites[1], (1920,1080))
     print(f'GOW109 refraction={rw}x{rh} patched={len(surfaces)}')
     applied = f'{rh}p' if surfaces else 'auto'
     print(f'GOW62 eboot reflections_requested={reflections} applied={applied} main={resolution} AO={ao} SSR={ssr if ao == "1" else "0"}')

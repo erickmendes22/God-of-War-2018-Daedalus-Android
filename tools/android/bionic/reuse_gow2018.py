@@ -46,7 +46,7 @@ with tarfile.open(fileobj=io.BytesIO(native),mode='r:gz') as src,tarfile.open(ou
                 info=json.load(data)
                 info.pop('adreno7xx_driver',None)
                 info['driver']=json.loads(Path('tools/android/bionic/driver.json').read_text())
-                info.update(version='0.1.0',runtime_name='daedalus-gow2018-bionic-0.1.0')
+                info.update(version='0.2.0',runtime_name='daedalus-gow2018-bionic-0.2.0')
                 raw=(json.dumps(info,indent=2)+'\n').encode()
             entry.size=len(raw)
             data=io.BytesIO(raw)

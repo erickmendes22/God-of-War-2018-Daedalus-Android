@@ -7,9 +7,9 @@ from scripts import gow2018 as g
 
 class Profile(unittest.TestCase):
     def test_options(self):
-        for fps,mode,low,fog,shadows in itertools.product(('30','60'),('native','720p','540p','360p'),('0','1'),('0','1'),('all','sun','off')):
+        for fps,mode,low,fog,shadows in itertools.product(('30','40','45','60','90','120'),('native','720p','540p','360p'),('0','1'),('0','1'),('all','sun','off')):
             writes=list(g.plan(fps,mode,low,fog,shadows))
-            self.assertEqual(len(writes), 1+3*int(fog)+(shadows!='all')+(fps=='60')+8*(mode!='native')+2*int(low)+4*(mode=='720p'))
+            self.assertEqual(len(writes), 1+3*int(fog)+(shadows!='all')+(fps!='30')+8*(mode!='native')+2*int(low)+4*(mode=='720p'))
             self.assertEqual(writes[0],(0xcd70d,struct.pack('<Q',0xfaaaa00000),struct.pack('<Q',0x3380000000)))
             used=set()
             for at,old,new in writes:
@@ -18,9 +18,10 @@ class Profile(unittest.TestCase):
                 data=range(at,at+len(old))
                 self.assertTrue(used.isdisjoint(data))
                 used.update(data)
-            self.assertEqual(g.SITE in used,fps=='60')
+            self.assertEqual(g.SITE in used,fps in ('40','45','60'))
+            self.assertEqual(g.SITE-9 in used,fps in ('90','120'))
     def test_invalid(self):
-        for values in [('120','native','0'),('30','4K','0'),('30','native','2')]:
+        for values in [('121','native','0'),('30','4K','0'),('30','native','2')]:
             with self.assertRaises(ValueError):
                 list(g.plan(*values))
         with self.assertRaises(ValueError):
@@ -38,7 +39,7 @@ class Profile(unittest.TestCase):
     def test_actual_files(self):
         game=Path(os.environ['GOW2018_GAME'])
         out=Path(os.environ['GOW2018_OUT'])
-        for args in itertools.product(('30','60'),('native','720p','540p','360p'),('0','1'),('0','1'),('all','sun','off')):
+        for args in itertools.product(('30','40','45','60','90','120'),('native','720p','540p','360p'),('0','1'),('0','1'),('all','sun','off')):
             g.build(game,out,*args)
             data=(out/'patches.bin').read_bytes()
             magic,base,count=struct.unpack_from('<8sQQ',data)

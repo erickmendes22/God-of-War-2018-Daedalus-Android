@@ -57,9 +57,13 @@ internal fun NordicStart(busy:Boolean, play:()->Unit, graphics:()->Unit, driver:
                 Image(painterResource(R.drawable.gow2018_cover),null,Modifier.fillMaxSize().padding(top=42.dp,bottom=54.dp),contentScale=ContentScale.Fit,alignment=Alignment.TopCenter)
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x44051420),Color.Transparent,Color.Transparent,colors.backgroundBottom))))
                 Row(Modifier.fillMaxWidth().padding(22.dp),horizontalArrangement=Arrangement.SpaceBetween){
-                    Text("◇  DAEDALUS",color=colors.gold,letterSpacing=2.sp,fontSize=13.sp,fontWeight=FontWeight.Bold)
-                    Text(context.resources.configuration.locales[0].toLanguageTag().uppercase(),color=Color.White,
-                        modifier=Modifier.clickable(onClick=language),fontSize=12.sp)
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                        Image(painterResource(R.drawable.ic_north_crest),null,Modifier.size(22.dp))
+                        Text("  DAEDALUS",color=colors.gold,letterSpacing=2.sp,fontSize=13.sp,
+                            fontFamily=FontFamily.Serif,fontWeight=FontWeight.Bold)
+                    }
+                    Text(context.resources.configuration.locales[0].toLanguageTag().uppercase(),color=colors.gold,
+                        modifier=Modifier.clickable(onClick=language).padding(6.dp),fontSize=12.sp)
                 }
                 Column(Modifier.align(Alignment.BottomCenter).padding(horizontal=23.dp,vertical=9.dp),horizontalAlignment=Alignment.CenterHorizontally){
                     Text(listOfNotNull(title,summary).joinToString("   ·   "),color=Color.White,fontSize=13.sp,fontWeight=FontWeight.Bold)
@@ -75,16 +79,16 @@ internal fun NordicStart(busy:Boolean, play:()->Unit, graphics:()->Unit, driver:
                     }
                 }
             }
-            NordicLink(R.drawable.ic_tune,stringResource(R.string.graphics_title),if (quality=="off") output else stringResource(Resolution2018.presets(Resolution2018.output(raw))[Resolution2018.presetIndex(raw)]),true,graphics)
+            NordicLink(R.drawable.ic_north_graphics,stringResource(R.string.graphics_title),if (quality=="off") output else stringResource(Resolution2018.presets(Resolution2018.output(raw))[Resolution2018.presetIndex(raw)]),true,graphics)
             val selection=GpuDriverManager.selected(context)
-            NordicLink(R.drawable.ic_settings,stringResource(R.string.gpu_driver_title),when {
+            NordicLink(R.drawable.ic_north_gpu,stringResource(R.string.gpu_driver_title),when {
                 selection.startsWith("custom:")->stringResource(R.string.custom_vulkan)
                 selection=="system"->stringResource(R.string.gpu_driver_system)
                 selection=="gen8"->stringResource(R.string.gpu_driver_bundled)
                 selection=="auto"->stringResource(R.string.auto_driver_label)
                 else->selection
             },true,driver)
-            NordicLink(R.drawable.ic_frames,stringResource(R.string.warm_title),
+            NordicLink(R.drawable.ic_north_forge,stringResource(R.string.warm_title),
                 status?:stringResource(R.string.warm_note),!busy,warm)
         }
     }
@@ -92,14 +96,18 @@ internal fun NordicStart(busy:Boolean, play:()->Unit, graphics:()->Unit, driver:
 
 @Composable
 private fun NordicLink(icon:Int,name:String,value:String,enabled:Boolean,action:()->Unit){
-    Row(Modifier.fillMaxWidth().clickable(enabled=enabled,onClick=action).heightIn(min=65.dp)
-        .padding(horizontal=26.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
-        Image(painterResource(icon),null,Modifier.size(23.dp),colorFilter=androidx.compose.ui.graphics.ColorFilter.tint(LauncherColors.gold))
+    val plate=CutCornerShape(10.dp)
+    Row(Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=3.dp)
+        .clip(plate).background(Brush.horizontalGradient(listOf(LauncherColors.surface,LauncherColors.navSurface)))
+        .border(1.dp,LauncherColors.gold.copy(alpha=.32f),plate)
+        .clickable(enabled=enabled,onClick=action).heightIn(min=59.dp)
+        .padding(horizontal=14.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
+        Image(painterResource(icon),null,Modifier.size(28.dp),colorFilter=androidx.compose.ui.graphics.ColorFilter.tint(LauncherColors.gold))
         Column(Modifier.weight(1f).padding(horizontal=15.dp)){
-            Text(name,color=if(enabled) Color.White else LauncherColors.textMuted,fontWeight=FontWeight.Bold,fontSize=16.sp)
+            Text(name,fontFamily=FontFamily.Serif,color=if(enabled) Color.White else LauncherColors.textMuted,fontWeight=FontWeight.Bold,fontSize=16.sp)
             Text(value,color=LauncherColors.textMuted,fontSize=13.sp)
         }
         Text("›",color=Color(0xffa6e3f2),fontSize=25.sp)
     }
-    Box(Modifier.fillMaxWidth(.86f).height(1.dp).background(Color(0x333e7288)))
+
 }

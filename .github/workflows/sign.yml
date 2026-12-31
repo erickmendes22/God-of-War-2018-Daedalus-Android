@@ -66,13 +66,13 @@ jobs:
           cp "$tmp/cert.der" "$RUNNER_TEMP/expected.der"
           mkdir -p signed
           "$BT/apksigner" sign --ks "$tmp/key" --ks-key-alias bionic --ks-pass env:PW --key-pass env:PW \
-            --out signed/GOW2018-Android-v0.1.0-bionic-arm64.apk staging/unsigned.bin
+            --out signed/GOW2018-Android-v${{ inputs.artifact && '0.2.0' || '0.1.0' }}-bionic-arm64.apk staging/unsigned.bin
       - name: Verify APK signatures and original signer before publication
         shell: bash
         run: |
           set -euo pipefail
           cd signed
-          apk=GOW2018-Android-v0.1.0-bionic-arm64.apk
+          apk=GOW2018-Android-v${{ inputs.artifact && '0.2.0' || '0.1.0' }}-bionic-arm64.apk
           "$BT/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/verification.txt"
           "$BT/apksigner" verify --print-certs-pem "$apk" > "$RUNNER_TEMP/public.pem"
           openssl x509 -in "$RUNNER_TEMP/public.pem" -outform DER -out "$RUNNER_TEMP/signer.der"
@@ -81,7 +81,7 @@ jobs:
           sha256sum "$apk" > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: GOW2018-0.1.0-SIGNED-arm64
+          name: GOW2018-${{ inputs.artifact && '0.2.0' || '0.1.0' }}-SIGNED-arm64
           path: |
             signed/*.apk
             signed/SHA256SUMS

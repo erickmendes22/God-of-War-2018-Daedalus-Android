@@ -155,11 +155,11 @@ private fun BottomNavigation(selectedTab: LauncherTab, onTabSelected: (LauncherT
                 .padding(4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            NavItem(LauncherTab.HOME, selectedTab == LauncherTab.HOME, stringResource(R.string.nav_home), R.drawable.ic_play, onTabSelected)
-            NavItem(LauncherTab.FILES, selectedTab == LauncherTab.FILES, stringResource(R.string.nav_files), R.drawable.ic_folder, onTabSelected)
-            NavItem(LauncherTab.GRAPHICS, selectedTab == LauncherTab.GRAPHICS, stringResource(R.string.nav_mods), R.drawable.ic_tune, onTabSelected)
-            NavItem(LauncherTab.SETTINGS, selectedTab == LauncherTab.SETTINGS || selectedTab == LauncherTab.DRIVER, stringResource(R.string.nav_settings), R.drawable.ic_settings, onTabSelected)
-            NavItem(LauncherTab.ABOUT, selectedTab == LauncherTab.ABOUT, stringResource(R.string.nav_about), R.drawable.gow18_badge, onTabSelected)
+            NavItem(LauncherTab.HOME, selectedTab == LauncherTab.HOME, stringResource(R.string.nav_home), R.drawable.ic_north_home, onTabSelected)
+            NavItem(LauncherTab.FILES, selectedTab == LauncherTab.FILES, stringResource(R.string.nav_files), R.drawable.ic_north_vault, onTabSelected)
+            NavItem(LauncherTab.GRAPHICS, selectedTab == LauncherTab.GRAPHICS, stringResource(R.string.nav_mods), R.drawable.ic_north_graphics, onTabSelected)
+            NavItem(LauncherTab.SETTINGS, selectedTab == LauncherTab.SETTINGS || selectedTab == LauncherTab.DRIVER, stringResource(R.string.nav_settings), R.drawable.ic_north_settings, onTabSelected)
+            NavItem(LauncherTab.ABOUT, selectedTab == LauncherTab.ABOUT, stringResource(R.string.nav_about), R.drawable.ic_north_crest, onTabSelected)
         }
     }
 
@@ -184,7 +184,7 @@ private fun RowScope.NavItem(
         verticalArrangement = Arrangement.Center,
     ) {
         Image(painterResource(icon),null,Modifier.size(21.dp),
-            colorFilter=if (icon==R.drawable.gow18_badge) null else
+            colorFilter=
                 androidx.compose.ui.graphics.ColorFilter.tint(if (selected) LauncherColors.gold else LauncherColors.textMuted))
         Text(label, color = if (selected) LauncherColors.textPrimary else LauncherColors.textMuted, fontSize = 9.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, letterSpacing = 0.3.sp, maxLines = 1)
     }

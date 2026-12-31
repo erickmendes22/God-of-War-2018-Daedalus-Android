@@ -41,10 +41,34 @@ internal fun SettingsScreen(
 
     val colors = LauncherColors
     ScreenColumn {
-        Text(stringResource(R.string.nav_settings), color=colors.textPrimary,fontSize=22.sp,fontWeight=FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(R.drawable.ic_north_settings),
+                null, Modifier.size(24.dp))
+            Text(stringResource(R.string.nav_settings), Modifier.padding(start = 12.dp),
+                color = colors.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                fontFamily = androidx.compose.ui.text.font.FontFamily.Serif)
+        }
         Text(stringResource(R.string.graphics_title)+"    ›", Modifier.fillMaxWidth()
             .background(colors.navSurface,androidx.compose.foundation.shape.CutCornerShape(10.dp))
             .clickable(onClick=openGraphics).padding(16.dp),color=colors.gold,fontWeight=FontWeight.Bold)
+        val prefs = remember(context) { context.getSharedPreferences("gow3", 0) }
+        var classic by remember(prefs) { mutableStateOf(prefs.getBoolean("classic18", false)) }
+        DisposableEffect(prefs) {
+            val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { store, key ->
+                if (key == "classic18" || key == null) classic = store.getBoolean("classic18", false)
+            }
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+        }
+        Text(tr("Estilo do controle na tela", "On-screen controller style"),
+            color = colors.gold, fontWeight = FontWeight.Bold)
+        NordicOptions(
+            listOf("action" to tr("Ação", "Action"), "classic" to tr("Clássico", "Classic")),
+            if (classic) "classic" else "action"
+        ) { choice ->
+            classic = choice == "classic"
+            prefs.edit().putBoolean("classic18", classic).apply()
+        }
         LaunchSettings(ini, graphics=false) { key, value -> save(mapOf(key to value)) }
         Text(tr("Diagnóstico", "Diagnostics"), color = colors.gold, fontWeight = FontWeight.Bold)
         Toggle(tr("Medir tempo da GPU por passe", "Measure GPU time per pass"), ini["gow2018_gpu_timing"] != "0") {
@@ -55,7 +79,6 @@ internal fun SettingsScreen(
         if (failed) Text(stringResource(R.string.patch_save_failed), color = colors.gold)
 
         LanguageSetting(onChangeLanguage)
-        val prefs = context.getSharedPreferences("gow3",0)
         var gameLang by remember { mutableStateOf(prefs.getString("game_language","auto")) }
         val languages = linkedMapOf("auto" to stringResource(R.string.follow_app),
             "17" to "Português (Brasil)", "7" to "Português (Portugal)", "1" to "English",

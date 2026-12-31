@@ -55,7 +55,7 @@
     <string name="param_option_performance">Performance</string>
     <string name="param_option_ultra_performance">Ultra Performance</string>
     <string name="param_shadows">Disable dynamic shadows</string>
-    <string name="param_desc_shadows">ON disables dynamic shadows by applying the verified v1.35 patch after restart. OFF keeps original shadows.</string>
+    <string name="param_desc_shadows">ON disables dynamic shadows by applying the verified shadow patch after restart. OFF keeps original shadows.</string>
     <string name="param_fps_limit">FPS limit</string>
     <string name="param_engine_fps">Engine FPS</string>
     <string name="param_vsync">VSync</string>
@@ -74,6 +74,9 @@
     <string name="param_option_1800p">1800p</string>
     <string name="param_option_4k">4K</string>
     <string name="param_option_30">30</string>
+    <string name="param_option_40" translatable="false">40</string>
+    <string name="param_option_45" translatable="false">45</string>
+    <string name="param_option_90" translatable="false">90</string>
     <string name="param_option_60">60</string>
     <string name="param_option_120">120</string>
     <string name="param_option_240">240</string>
@@ -231,7 +234,7 @@
     <string name="nav_mods">GRAPHICS</string>
     <string name="param_android_fullscreen">Fullscreen</string>
     <string name="param_desc_android_fullscreen">Fill the phone screen. Off keeps the original 16:9 aspect ratio.</string>
-    <string name="patch_next_launch">Changes apply on the next game launch. Resolution and FPS stay on Home.</string>
+    <string name="patch_next_launch">Changes apply on the next game launch. Set resolution and the FPS limit in Graphics.</string>
     <string name="patch_automatic">Managed automatically with the existing fixes and resolution settings.</string>
     <string name="patch_skip_intro">Skip Intro</string>
     <string name="patch_skip_video">Skip Any Video With X Button</string>
@@ -243,7 +246,7 @@
     <string name="patch_bloom">Disable Bloom</string>
     <string name="patch_particles">Disable Soft Particles</string>
     <string name="patch_save_failed">Could not save patch settings.</string>
-    <string name="patch_effect_note">Optional effect patches require a supported 01.35 executable.</string>
+    <string name="patch_effect_note">Effect patches are checked against the executable at launch.</string>
     <string name="param_expand_video_arena">Expand video arena</string>
     <string name="param_desc_expand_video_arena">Increases the game video arena independently of resolution. OFF keeps the original arena and may cause texture errors or crashes, especially at higher resolutions. Requires restart.</string>
     <string name="contact_bionic_label">Android/Bionic runtime</string>

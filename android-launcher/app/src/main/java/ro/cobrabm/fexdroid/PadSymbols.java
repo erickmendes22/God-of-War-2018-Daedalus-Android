@@ -65,10 +65,16 @@ final class PadSymbols {
             p.setStyle(Paint.Style.FILL);p.setColor(LIGHT);c.drawCircle(119,43,14,p);
             break;
         case "r3":
-            // Four lock brackets around a target diamond.
-            path("M42 75 V52 L52 42 H75 M117 42 H140 L150 52 V75 M150 117 V140 L140 150 H117 M75 150 H52 L42 140 V117",LIGHT,8);
-            path("M96 53 L134 96 L96 139 L58 96 Z",GOLD,5);
-            path("M96 77 L112 96 L96 115 L80 96 Z",ICE,0);
+            // Finisher: skull under a red strike marker. Action layout only.
+            path("M49 32 L96 46 L143 32 L96 70 Z",0xffff5144,0);
+            path("M49 32 L96 46 L143 32 L96 54 Z",0xffffae83,0);
+            path("M70 30 L96 19 L122 30 L96 37 Z",0xffff5144,0);
+            path("M43 84 L53 63 L65 55 L96 80 L127 55 L139 63 L149 84 L144 108 L149 122 L126 132 L120 153 L106 162 H86 L72 153 L66 132 L43 122 L48 108 Z",GOLD,0);
+            path("M43 84 L53 63 L65 55 L96 80 L66 68 L53 89 L48 108 Z M149 84 L139 63 L127 55 L96 80 L126 68 L139 89 L144 108 Z",LIGHT,0);
+            path("M43 122 L67 119 L80 134 L79 152 L86 162 L72 153 L66 132 Z M149 122 L125 119 L112 134 L113 152 L106 162 L120 153 L126 132 Z",0xffb7793e,0);
+            path("M55 87 L88 101 L84 112 L69 116 L56 106 Z M137 87 L104 101 L108 112 L123 116 L136 106 Z",0xff121c27,0);
+            path("M96 110 L106 129 L96 125 L86 129 Z M81 165 L82 136 L89 139 L90 165 Z M102 165 L103 139 L110 136 L111 165 Z",0xff121c27,0);
+            path("M62 66 L77 81 L72 81 L82 94 L63 80 L69 80 Z",0xffb7793e,0);
             break;
         case "r1": axe(false); break;
         case "triangle": axe(true); break;

@@ -30,8 +30,8 @@ internal fun GraphicsEffects(ini: Map<String, String>, save: (Map<String, String
         fontWeight = FontWeight.Bold)
     NordicOptions(listOf("1" to tr("Desligado", "Off"), "2" to "2×", "3" to "3×", "4" to "4×"),
         ini["gow2018_zerofg"] ?: "1") { save(mapOf("gow2018_zerofg" to it)) }
-    Text(tr("Até 120 FPS conforme a tela e o desempenho. Requer Vulkan 1.3 e pode aumentar a latência.",
-        "Up to 120 FPS depending on display and performance. Requires Vulkan 1.3 and may increase latency."),
+    Text(tr("O HUD mostra o total apresentado, até 120 FPS. O ZeroFG requer Vulkan 1.3 e pode aumentar a latência.",
+        "The HUD includes generated frames, up to 120 FPS. ZeroFG requires Vulkan 1.3 and may increase latency."),
         color = colors.textMuted)
     Text(tr("Qualidade dos modelos", "Model quality"), color = colors.gold, fontWeight = FontWeight.Bold)
     NordicOptions(listOf("0" to tr("Original", "Original"), "1" to tr("Média", "Medium"), "2" to tr("Baixa", "Low"), "3" to tr("Mínima", "Minimum")), (ini["gow2018_model_lod"] ?: "0")) {

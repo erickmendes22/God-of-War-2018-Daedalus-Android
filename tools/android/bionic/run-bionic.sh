@@ -317,7 +317,7 @@ export GOW3_FAULT_WINDOW="${GOW3_FAULT_WINDOW:-1024}"
 [ -r "$runtime/parallel/libgow3gpu.so" ] || { echo 'Missing graphics runtime' >&2; exit 2; }
 export LD_LIBRARY_PATH="$runtime/parallel:$LD_LIBRARY_PATH"
 echo "GOW2018 readback: mode=$GOW3_READBACKS linearImages=$GOW3_READBACK_LINEAR asyncFault=$GOW2018_ASYNC_FAULT prefetch=$GOW2018_PREFETCH balanced=$GOW2018_BALANCED lightMask=$GOW2018_LIGHT_MASK hdrPipeline=$GOW2018_HDR_PIPELINE"
-echo "GOW2018 buffers policy: prefetch=$GOW2018_PREFETCH drawPipe=$GOW3_DRAW_PIPE pipeSpin=${GOW3_PIPE_SPIN_US}us prepWorkers=$GOW3_PREP_WORKERS extraKiB=192 inline=1 renderer=0.1.0 ubo=$GOW3_UBO ib=$GOW2018_IB"
+echo "GOW2018 buffers policy: prefetch=$GOW2018_PREFETCH drawPipe=$GOW3_DRAW_PIPE pipeSpin=${GOW3_PIPE_SPIN_US}us prepWorkers=$GOW3_PREP_WORKERS extraKiB=192 inline=1 renderer=0.2.0 ubo=$GOW3_UBO ib=$GOW2018_IB"
 echo "GOW2018 CPU memory fault window: ${GOW3_FAULT_WINDOW} KiB (scene-calibrated; override for A/B)"
 echo "GOW61 CPU counters: trace=$GOW61_TRACE (set GOW61_TRACE=1 to collect per-draw push/descriptor counts)"
 export GOW2018_FILTER_GEOMETRY=1 GOW3_DEFERRED_READBACK=1 GOW2018_WAIT_SITES=1
@@ -453,6 +453,14 @@ echo 'GOW 2018 | Linking game modules'
 "$runtime/bin/gow3-prepare" "$game" "$out"
 echo 'GOW 2018 | Checking eboot and patch locations'
 fps=$(setting fps_limit)
+case "$fps" in
+    30|60) hz=60 ;;
+    40|120) hz=120 ;;
+    45|90) hz=90 ;;
+    *) fps=60; hz=60 ;;
+esac
+engine=60
+if [ "$fps" -gt 60 ]; then engine=120; fi
 # Scope the startup probe to the reported handset and native preset.
 # Never infer this issue from an Adreno model or a driver string.
 unset GOW159_MODEL
@@ -498,7 +506,8 @@ export GOW62_ANISO_CAP="${aniso62:-0}" GOW62_MIP_BIAS="${mip62:-0}"
 echo "GOW62 texture settings anisotropy=$GOW62_ANISO_CAP mip=$GOW62_MIP_BIAS"
 "$python" "$base/scripts/gow2018.py" "$game" "$out" "${fps:-60}" "${resolution:-720p}" "${low:-0}" "${fog:-1}" "${shadows:-sun}" "${reflections:-auto}" "${ssr:-1}" "${ao:-1}" "${dof:-1}" "${model:-0}"
 echo "GOW94 visibility=$GOW92_VISIBILITY predication=$GOW3_PREDICATION bounds=$GOW94_BOUNDS mirrorsAndSsrOff=$GOW92_NO_MIRRORS"
-export GOW3_DMEM_MB=5056 GOW3_VBLANK_HZ=60 GOW3_ENGINE_FPS=60 GOW3_FPS_LIMIT="${fps:-60}"
+export GOW256_VBLANK_LOCK=1
+export GOW3_DMEM_MB=5056 GOW3_VBLANK_HZ="$hz" GOW3_ENGINE_FPS="$engine" GOW3_FPS_LIMIT="${fps:-60}"
 export GOW2018_IMPORT_LOG=1 GOW3_PRESENT_THREAD=1 GOW3_STALE_READBACK=0 GOW3_FRAME_STATS=1
 export GOW3_THREAD_TRACE="${GOW3_THREAD_TRACE:-1}"
 echo "GOW2018 CPU thread trace: ${GOW3_THREAD_TRACE} (250 ms /proc sampling; profiler cost logged)"

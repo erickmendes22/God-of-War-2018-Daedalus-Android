@@ -64,8 +64,8 @@ internal fun AboutScreen() {
         }
         Text(stringResource(R.string.about_description), color = LauncherColors.textPrimary, fontSize = 14.sp, lineHeight = 21.sp)
         Text(stringResource(R.string.nordic_credit), color = LauncherColors.gold, fontSize = 12.sp)
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(LauncherColors.surface)
-            .border(BorderStroke(1.dp, LauncherColors.gold.copy(alpha = .55f)), RoundedCornerShape(14.dp))
+        Column(Modifier.fillMaxWidth().clip(androidx.compose.foundation.shape.CutCornerShape(14.dp)).background(LauncherColors.surface)
+            .border(BorderStroke(1.dp, LauncherColors.gold.copy(alpha = .55f)), androidx.compose.foundation.shape.CutCornerShape(14.dp))
             .padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(stringResource(R.string.support_title), color = LauncherColors.gold, fontFamily = FontFamily.Serif,
                 fontSize = 18.sp, fontWeight = FontWeight.Bold)

@@ -10,6 +10,8 @@ final class UiText {
     private static final Map<String,String> PT = new LinkedHashMap<>();
     private static final Map<String,String> ES=new LinkedHashMap<>();
     static {
+        PT.put("Limits game frames before ZeroFG. Changes apply on the next launch.", "Limita o FPS do jogo antes do ZeroFG. Vale ao reiniciar o jogo.");
+        PT.put("Offline play only. Changes apply immediately on compatible versions.", "Somente offline. As alterações são imediatas nas versões compatíveis.");
         PT.put("Diagnostics", "Diagnóstico");
         PT.put("Session", "Sessão");
         PT.put("Shadows", "Sombras");

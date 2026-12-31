@@ -15,8 +15,18 @@ inline constexpr std::array<std::string_view, DisplayModeCount> DisplayModeKeys 
 inline constexpr std::array<const char*, DisplayModeCount> DisplayModeNames = {
     "Windowed", "Borderless", "Fullscreen"};
 
+// The verified high-rate profile owns the 30-to-60 divider even if a
+// guest resolves SetFlipRate indirectly. Preserve every other divisor.
+inline bool PresentSlot256(unsigned long long tick, unsigned hz, unsigned limit,
+                           unsigned rate, bool fallback) {
+    const bool locked=limit && hz && hz%limit==0;
+    const bool due=locked ? tick%(hz/limit)==0 : fallback;
+    const bool unlocked=locked && hz==limit && (limit==90 || limit==120) && rate==1;
+    return due && (unlocked || tick%(1ull+rate)==0);
+}
+
 /// Present rate limits; 0 = unlimited.
-inline constexpr std::array<int, 5> FpsLimits = {30, 60, 120, 240, 0};
+inline constexpr std::array<int, 8> FpsLimits = {30, 40, 45, 60, 90, 120, 240, 0};
 
 /// Game patch suffixes ("Resolution Patch - <name>"); "native" is no resolution patch.
 inline constexpr std::array<std::string_view, 11> Resolutions = {

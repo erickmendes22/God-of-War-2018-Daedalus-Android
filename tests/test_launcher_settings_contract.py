@@ -25,7 +25,7 @@ ACTIVITY = FEWDROID / 'GameActivity.java'
 # gow3_graphics.h FpsLimits: the present-rate limits the runtime accepts. Anything
 # else is ParseFpsLimit -> 0 (unlimited). my-docs/gow3/LAUNCHER.md documents the same
 # set as FPS_LIMITS, and the Home page LaunchParams.kt offers it too.
-FPS_LIMITS = ('30', '60', '120', '240', '0')
+FPS_LIMITS = ('30', '40', '45', '60', '90', '120')
 # run-gow3.sh: flow=$(setting lsfg_flow_scale); case $flow in 0.25|0.5|0.75|1|1.0)
 LSFG_FLOW_SCALES = ('0.25', '0.5', '0.75', '1.0')
 # gow3_settings.cpp cheat_keys: note cheat_item is singular.
@@ -81,24 +81,20 @@ class FpsLimitOptionDomain(unittest.TestCase):
         names = _java_string_array(source, 'FPS_NAMES')
         values = _java_string_array(source, 'FPS_VALUES')
         self.assertEqual(len(names), len(values), 'FPS_NAMES/FPS_VALUES must stay aligned')
-        for dropped in ('40', '45'):
-            self.assertNotIn(dropped, values,
-                             'ParseFpsLimit maps %s to 0 (unlimited)' % dropped)
-            self.assertNotIn(dropped, names, 'the %s FPS option misleads the player' % dropped)
+        self.assertEqual(names, values)
+        runtime = _read(ROOT / "gpu/shim/gow3_graphics.h")
+        limits = re.search(r'FpsLimits = \{([^}]+)',runtime).group(1)
+        self.assertTrue(set(values).issubset(set(re.findall(r'\d+',limits))))
 
     def test_drawer_summary_uses_the_same_fps_domain(self):
-        refresh = _method(_read(ACTIVITY), 'private void refreshDrawer()',
-                          'private void openDrawer()')
-        self.assertIn('limit.matches("%s")' % '|'.join(FPS_LIMITS[:-1]), refresh)
-        self.assertNotIn('40|45', refresh)
+        refresh = _method(_read(ACTIVITY), 'private void refreshDrawer()', 'private void openDrawer()')
+        self.assertIn('SettingsDialog.fpsLimit(setting("fps_limit"))',refresh)
+        self.assertIn('for (String limit : FPS_VALUES)',_read(DIALOG))
 
     def test_refresh_rate_target_uses_the_same_fps_domain(self):
-        pick = _body_from(_read(ACTIVITY), 'private void pickRefreshRate()')
-        for limit in FPS_LIMITS[:-1]:
-            self.assertIn('"%s".equals(limit)' % limit, pick,
-                          'fps_limit=%s must reach the refresh-rate target' % limit)
-        self.assertNotIn('"40".equals(limit)', pick)
-        self.assertNotIn('"45".equals(limit)', pick)
+        pick = _body_from(_read(ACTIVITY), 'private int panelRate(boolean preferMultiple)')
+        self.assertIn('SettingsDialog.fpsLimit(setting("fps_limit"))',pick)
+        self.assertIn('rate % target == 0',pick)
 
 
 class LosslessFlowScaleDomain(unittest.TestCase):

@@ -40,7 +40,7 @@
     <string name="param_option_performance">Desempenho</string>
     <string name="param_option_ultra_performance">Desempenho máximo</string>
     <string name="param_shadows">Desativar sombras dinâmicas</string>
-    <string name="param_desc_shadows">Ativado desliga as sombras dinâmicas usando o patch validado para a versão 1.35 após reiniciar. Desativado mantém as sombras originais.</string>
+    <string name="param_desc_shadows">Ativado desliga as sombras dinâmicas usando o patch verificado de sombras após reiniciar. Desativado mantém as sombras originais.</string>
     <string name="param_fps_limit">Limite de FPS</string>
     <string name="param_engine_fps">FPS do motor do jogo</string>
     <string name="param_vsync">VSync</string>
@@ -194,7 +194,7 @@
     <string name="nav_mods">GRÁFICOS</string>
     <string name="param_android_fullscreen">Tela cheia</string>
     <string name="param_desc_android_fullscreen">Preenche a tela do celular. Desativado mantém a proporção original 16:9.</string>
-    <string name="patch_next_launch">As alterações são aplicadas ao iniciar o jogo. Resolução e FPS continuam no Início.</string>
+    <string name="patch_next_launch">As alterações são aplicadas ao iniciar o jogo. Ajuste a resolução e o limite de FPS em Gráficos.</string>
     <string name="patch_automatic">Gerenciado automaticamente pelas correções e pela resolução selecionada.</string>
     <string name="patch_skip_intro">Pular introdução</string>
     <string name="patch_skip_video">Pular vídeos com o botão X</string>
@@ -206,7 +206,7 @@
     <string name="patch_bloom">Desativar Bloom</string>
     <string name="patch_particles">Desativar partículas suaves</string>
     <string name="patch_save_failed">Não foi possível salvar os patches.</string>
-    <string name="patch_effect_note">Os patches opcionais de efeitos exigem um executável 01.35 compatível.</string>
+    <string name="patch_effect_note">Os patches de efeitos são verificados no executável ao iniciar.</string>
     <string name="param_expand_video_arena">Aumentar arena de vídeo</string>
     <string name="param_desc_expand_video_arena">Aumenta a arena de vídeo do jogo independentemente da resolução. Desativado mantém a arena original e pode causar erros de textura ou falhas, especialmente em resoluções maiores. Requer reiniciar.</string>
     <string name="contact_bionic_label">Runtime Android/Bionic</string>

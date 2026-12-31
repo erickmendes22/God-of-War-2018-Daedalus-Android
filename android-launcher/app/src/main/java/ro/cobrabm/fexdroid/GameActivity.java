@@ -84,7 +84,7 @@ public final class GameActivity extends Activity {
         boolean old;
         ControllerHost() {
             super(GameActivity.this);
-            choose(getSharedPreferences("gow3",MODE_PRIVATE).getBoolean("classic18",true));
+            choose(getSharedPreferences("gow3",MODE_PRIVATE).getBoolean("classic18",false));
         }
         void choose(boolean value){
             if (getChildCount()==0 || old!=value) {
@@ -151,7 +151,7 @@ public final class GameActivity extends Activity {
             }
             setDetail(fgRow,labels[index]);
             WindowManager.LayoutParams attrs=getWindow().getAttributes();
-            attrs.preferredRefreshRate=index==0?0:zeroFgRefresh();
+            attrs.preferredRefreshRate=index==0 && !needsRefreshHint()?0:zeroFgRefresh();
             getWindow().setAttributes(attrs);
         });
     }
@@ -246,17 +246,30 @@ public final class GameActivity extends Activity {
     }
 
     // Keep the physical resolution. Android can decline this refresh-rate hint.
-    private int zeroFgRefresh() {
+    private int zeroFgRefresh() { return panelRate(true); }
+
+    private int panelRate(boolean preferMultiple) {
         android.view.Display display = getWindowManager().getDefaultDisplay();
         android.view.Display.Mode current = display.getMode();
-        float best = current.getRefreshRate();
+        int fps = Integer.parseInt(SettingsDialog.fpsLimit(setting("fps_limit")));
+        int target = Math.min(120, fps * (fgIndex()+1));
+        int best = 0, aligned = 0;
         for (android.view.Display.Mode candidate : display.getSupportedModes()) {
             if (candidate.getPhysicalWidth() == current.getPhysicalWidth() &&
                 candidate.getPhysicalHeight() == current.getPhysicalHeight() &&
-                candidate.getRefreshRate() <= 120.5f)
-                best = Math.max(best, candidate.getRefreshRate());
+                candidate.getRefreshRate() <= 120.5f) {
+                int rate = Math.round(candidate.getRefreshRate());
+                best = Math.max(best,rate);
+                if (rate >= 60 && rate % target == 0) aligned = Math.max(aligned,rate);
+            }
         }
-        return Math.min(120, Math.round(best));
+        if (preferMultiple && aligned > 0) return aligned;
+        return Math.min(120,best > 0 ? best : Math.round(current.getRefreshRate()));
+    }
+
+    private boolean needsRefreshHint() {
+        int fps = Integer.parseInt(SettingsDialog.fpsLimit(setting("fps_limit")));
+        return fps == 40 || fps == 45 || fps > 60;
     }
 
     private boolean isZeroFgEnabled() {
@@ -268,7 +281,7 @@ public final class GameActivity extends Activity {
         if (destroyed || !holder.getSurface().isValid()) return;
         try {
             if (Build.VERSION.SDK_INT < 30) throw new java.io.IOException("Bionic runtime requires Android 11 or newer");
-            if (!precompileOnly && isZeroFgEnabled()) {
+            if (!precompileOnly && (isZeroFgEnabled() || needsRefreshHint())) {
                 WindowManager.LayoutParams attrs = getWindow().getAttributes();
                 attrs.preferredRefreshRate = zeroFgRefresh();
                 getWindow().setAttributes(attrs);
@@ -402,38 +415,39 @@ public final class GameActivity extends Activity {
             new SettingsDialog(this,new File(BASE,"gow3.ini"),this::restartGame).showCheats();
         });
          */
-        resume.setBackgroundColor(0xff214454);
+        // Keep the focus and press states for controller navigation.
         section("Display and controls");
         if (bionicRuntime() && !precompileOnly)
-            fgRow=menuItem("ic_frames","ZeroFG",fgLabels()[fgIndex()],this::selectFg);
-        graphicsItem=menuItem("ic_tune","Graphics settings","",() -> {
+            fgRow=menuItem("ic_north_zero","ZeroFG",fgLabels()[fgIndex()],this::selectFg);
+        graphicsItem=menuItem("ic_north_graphics","Graphics settings","",() -> {
             new SettingsDialog(this,new File(BASE,"gow3.ini"),this::restartGame).show();
         });
 
-        if (bionicRuntime()) aspectItem=menuItem("ic_frames",
+        if (bionicRuntime()) aspectItem=menuItem("ic_north_aspect",
             getString(com.gow3.android.R.string.display_mode),"",this::toggleAspect);
-        hudRow=menuItem("ic_tune","Performance HUD","",this::selectHud);
+        hudRow=menuItem("ic_north_hud","Performance HUD","",this::selectHud);
         menuItem("ic_gamepad","Controls",null,()->page(controlsPage));
         section("Session");
-        menuItem("ic_settings","Diagnostics",null,()->page(diagnosticPage));
+        menuItem("ic_north_diag","Diagnostics",null,()->page(diagnosticPage));
         menuItem("ic_exit","Restart or quit",null,()->page(sessionPage));
 
         controlsPage=subPage("Controls");
-        menuItem("ic_gamepad","Controller style",null,()->{
-            String[] names={UiText.get(this,"Classic"),UiText.get(this,"Action")};
-            NordicPanel.choose(this,UiText.get(this,"Controller style"),names,controllerOverlay.old?0:1,index->{
-                getSharedPreferences("gow3",MODE_PRIVATE).edit().putBoolean("classic18",index==0).apply();
-                controllerOverlay.choose(index==0);closeDrawer();
+        menuItem("ic_north_style","Controller style",null,()->{
+            String[] names={UiText.get(this,"Action"),UiText.get(this,"Classic")};
+            NordicPanel.choose(this,UiText.get(this,"Controller style"),names,controllerOverlay.old?1:0,index->{
+                boolean classic=index==1;
+                getSharedPreferences("gow3",MODE_PRIVATE).edit().putBoolean("classic18",classic).apply();
+                controllerOverlay.choose(classic);closeDrawer();
             });
         });
-        menuItem("ic_tune","Transparency",null,this::transparency);
+        menuItem("ic_north_opacity","Transparency",null,this::transparency);
         controllerItem=menuItem("ic_gamepad","On-screen controller","",() -> {
             boolean enabled=!controllerEnabled();
             getSharedPreferences("gow3",MODE_PRIVATE).edit().putBoolean("controller_overlay",enabled).apply();
             controllerOverlay.release();
             closeDrawer();
         });
-        swapFaceItem=menuItem("ic_gamepad","Swap Square/Triangle","",() -> {
+        swapFaceItem=menuItem("ic_north_swap","Swap Square/Triangle","",() -> {
             boolean enabled=!getSharedPreferences("gow3",MODE_PRIVATE).getBoolean("swap_square_triangle",false);
             getSharedPreferences("gow3",MODE_PRIVATE).edit().putBoolean("swap_square_triangle",enabled).apply();
             pad.setSwapFaceButtons(enabled);
@@ -451,10 +465,10 @@ public final class GameActivity extends Activity {
 
         diagnosticPage=subPage("Diagnostics");
         boolean capturePt="pt".equals(getResources().getConfiguration().getLocales().get(0).getLanguage());
-        menuItem("ic_settings",capturePt?"Capturar diagnóstico gráfico":"Capture GPU diagnostics",
+        menuItem("ic_north_capture",capturePt?"Capturar diagnóstico gráfico":"Capture GPU diagnostics",
             capturePt?"Até 92 quadros · uma vez por execução":"Up to 92 frames · once per launch",
             () -> requestGpuCapture(capturePt));
-        menuItem("ic_settings",getString(com.gow3.android.R.string.log_export),null,() -> {
+        menuItem("ic_north_export",getString(com.gow3.android.R.string.log_export),null,() -> {
             exportLogs.exportFromGame();
         });
         sessionPage=subPage("Restart or quit");
@@ -504,7 +518,11 @@ public final class GameActivity extends Activity {
         GradientDrawable pressed=new GradientDrawable(); pressed.setColor(0x44c6ad76); pressed.setCornerRadius(dp(10));
         states.addState(new int[]{android.R.attr.state_pressed},pressed);
         states.addState(new int[]{android.R.attr.state_focused},lit);
-        states.addState(new int[]{},new android.graphics.drawable.ColorDrawable(0));
+        GradientDrawable rest=new GradientDrawable();
+        rest.setCornerRadius(dp(8));
+        rest.setColor("ic_play".equals(icon)?0xff214454:0x50153040);
+        rest.setStroke(dp(1),"ic_play".equals(icon)?0x99e5c28b:0x263f7488);
+        states.addState(new int[]{},rest);
         row.setBackground(states);
 
         android.widget.ImageView image=new android.widget.ImageView(this);
@@ -514,7 +532,8 @@ public final class GameActivity extends Activity {
         row.addView(image,ip);
 
         LinearLayout texts=new LinearLayout(this); texts.setOrientation(LinearLayout.VERTICAL);
-        TextView name=text(title,15,0xffe8dfc9);
+        TextView name=text(title,15,0xfff6ebd7);
+        name.setTypeface(Typeface.SERIF,Typeface.BOLD);
         texts.addView(name);
         if (detail!=null) {
             TextView second=text(detail,12,0xffa6e3f2); second.setTag("detail");
@@ -547,12 +566,12 @@ public final class GameActivity extends Activity {
             String res=setting("render_resolution");
             res=SettingsDialog.resolutionLabel(res);
             if (res==null || res.isEmpty()) res="720p";
-            setDetail(graphicsItem,res+" · "+("30".equals(setting("fps_limit")) ? "30" : "60")+" FPS");
+            setDetail(graphicsItem,res+" · "+SettingsDialog.fpsLimit(setting("fps_limit"))+" FPS");
         } else {
             String upscaler=SettingsDialog.resolutionLabel(setting("render_resolution"));
             String limit=setting("fps_limit");
             setDetail(graphicsItem,upscaler+" · "+("0".equals(limit) ? "no FPS limit"
-                : (limit==null || !limit.matches("30|60|120|240") ? "30" : limit)+" FPS limit"));
+                : (limit==null || !limit.matches("30|40|45|60|90|120|240") ? "30" : limit)+" FPS limit"));
         }
         setDetail(controllerItem,controllerEnabled() ? "On" : "Off");
         setDetail(swapFaceItem,getSharedPreferences("gow3",MODE_PRIVATE).getBoolean("swap_square_triangle",false) ? "On" : "Off");
@@ -700,7 +719,7 @@ public final class GameActivity extends Activity {
             env.put("PATH","/system/bin"); env.put("TMPDIR",BASE+"/tmp"); env.put("XDG_RUNTIME_DIR",BASE+"/tmp");
             env.put("LD_LIBRARY_PATH",BASE+"/arm64/lib:"+BASE+"/arm64/python/lib");
             env.put("GOW3_PRESENT_SOCKET",BASE+"/present.sock");
-            env.put("GOW_ZERO_FG_HZ",String.valueOf(zeroFgRefresh()));
+            env.put("GOW_ZERO_FG_HZ",String.valueOf(panelRate(false)));
             env.put("GOW3_DISPLAY_HZ",String.valueOf(Math.round(getWindowManager().getDefaultDisplay().getRefreshRate())));
             return b.start();
         }

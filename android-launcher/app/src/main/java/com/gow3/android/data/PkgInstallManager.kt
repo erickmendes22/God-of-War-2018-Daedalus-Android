@@ -369,8 +369,8 @@ internal class PkgInstallManager(
                 "1.36 installed. The executable and patch locations will be checked at launch.",
                 "1.36 instalada. O executável e os endereços dos patches serão verificados ao iniciar.")
             version in listOf("01.00", "1.00") -> localized(
-                "Base 1.00 installed. Install update $supported for $title before playing.",
-                "Base 1.00 instalada. Instale a atualização $supported de $title antes de jogar.")
+                "Base 1.00 installed. Compatibility will be checked at launch. Other executables require $supported for $title.",
+                "Base 1.00 instalada. O executável será verificado ao iniciar. Outras variantes exigem a atualização $supported de $title.")
             version in listOf("01.35", "1.35") -> localized(
                 "1.35 installed. Patches will be checked at launch.",
                 "1.35 instalada. Os patches serão verificados ao iniciar.")

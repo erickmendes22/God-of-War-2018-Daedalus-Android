@@ -24,9 +24,7 @@ internal data class LaunchOption(val value: String, val labelRes: Int)
  * launcher 编辑的启动参数，由 Android 运行时消费的 gow3.ini 键支撑。
  * 默认值与取值域遵循 `SettingsDialog.java` 的常量（RESOLUTION_VALUES/FPS_VALUES …）
  * 以及 `gpu/shim/gow3_graphics.h` / `gpu/shim/gow3_settings.cpp` 中的运行时解析器；
- * 当两者不一致时（fps_limit：Java 前端提供 40/45，但 `ParseFpsLimit` 把它们映射为 0）
- * 以运行时取值域为准，确保每个选项都实际生效。
- *
+ * FPS choices use the same set as the Android game launcher.
  * 各参数的默认值均为移动端优化值（render_resolution=720p、output_res=1280x720、fps_limit=60、
  * engine_fps=60；display_mode 已从可编辑项移除，固定 fullscreen）。这些默认值
  * MUST 与 `tools/android/config/gow3-default.ini`（首启落盘为 gow3.ini 的基准）
@@ -97,7 +95,11 @@ internal object LaunchParams {
             key = "fps_limit", labelRes = R.string.param_fps_limit, groupRes = R.string.param_group_performance,
             options = listOf(
                 LaunchOption("30", R.string.param_option_30),
+                LaunchOption("40", R.string.param_option_40),
+                LaunchOption("45", R.string.param_option_45),
                 LaunchOption("60", R.string.param_option_60),
+                LaunchOption("90", R.string.param_option_90),
+                LaunchOption("120", R.string.param_option_120),
             ),
             // 移动端优化默认值：以 60 封顶，避免无限帧率导致发热与耗电。
             // 与 tools/android/config/gow3-default.ini 保持一致。

@@ -110,7 +110,7 @@ try:
     capture('about')
     shell('uiautomator','dump','/sdcard/window.xml')
     about = shell('cat','/sdcard/window.xml')
-    assert '0.1.0' in about and ('Donate' in about or 'Doar' in about), 'Version or donation action missing'
+    assert '0.2.0' in about and ('Donate' in about or 'Doar' in about), 'Version or donation action missing'
     tap('HOME|INÍCIO')
     tap('GRAPHICS|GRÁFICOS')
     tap(r'Ultra (?:Quality|qualidade)')

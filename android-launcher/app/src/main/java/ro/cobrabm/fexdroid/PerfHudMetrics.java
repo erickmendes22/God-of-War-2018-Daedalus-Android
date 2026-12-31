@@ -109,9 +109,8 @@ final class PerfHudMetrics {
     }
 
     /** Actual Android presentation completions, including the real frames. */
-    static String fpsSegment(int sourceFps, int presentedFps, int multiplier) {
-        if (multiplier < 2 || presentedFps <= sourceFps) return String.valueOf(sourceFps);
-        return sourceFps + " FPS REAL ×" + multiplier + " → " + presentedFps + " FPS";
+    static int displayFps(int sourceFps, int presentedFps) {
+        return presentedFps >= 0 ? presentedFps : sourceFps;
     }
 
     /**

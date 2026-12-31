@@ -26,12 +26,20 @@ struct ZeroFrameGenerator {
     unsigned slot{}, factor{1};
     bool failed{};
     unsigned phases{1}, panel_hz{120};
-    std::chrono::steady_clock::time_point deadline{};
-    std::chrono::nanoseconds interval{};
+    SmoothPresentation256 timing;
+    bool interpolated{};
     void Pace() {
-        if (failed || !engine || !start) return;
-        std::this_thread::sleep_until(deadline);
-        deadline=std::chrono::steady_clock::now()+interval;
+        if (failed || !engine || !start || !timing.step.count()) return;
+        using Clock = std::chrono::steady_clock;
+        const auto at = Clock::time_point(std::chrono::duration_cast<Clock::duration>(timing.target()));
+        // When the queue has no spare buffer, the real frame goes now.
+        if (!interpolated && !timing.sent) return;
+        interpolated = false;
+        ++timing.sent;
+        if (Clock::now() >= at) return;
+        // Short final yield instead of spinning for a whole millisecond on a phone.
+        std::this_thread::sleep_until(at - std::chrono::microseconds(180));
+        while (Clock::now() < at) std::this_thread::yield();
     }
 
     explicit ZeroFrameGenerator(const Instance& instance) : host(instance) {
@@ -120,7 +128,7 @@ struct ZeroFrameGenerator {
         // Only optical flow and interpolated pictures use a smaller grid.
         // The real frame still goes straight to the original full-size blit.
         const unsigned height = std::min<unsigned>(540, frame.height);
-        if (!height || !frame.width) return 1;
+        if (!height || !frame.width) { history.sequence = start = 0; return 1; }
         const unsigned width = (frame.width * height + frame.height / 2) / frame.height;
         if (!engine || history.width != width || history.height != height ||
             history.format != static_cast<VkFormat>(format)) {
@@ -173,10 +181,11 @@ struct ZeroFrameGenerator {
         const u64 elapsed = now - start;
         start = now;
 
-        const auto budget=FrameBudget211::fit(std::chrono::nanoseconds(elapsed),factor,panel_hz);
-        interval=budget.interval;
-        phases=budget.count;
-        if (elapsed < 1000000 || elapsed > 100000000 || !history.sequence) {
+        using Ns = std::chrono::nanoseconds;
+        timing.begin(Ns(now),Ns(elapsed),factor,panel_hz,history.sequence != 0);
+        interpolated=false;
+        phases=timing.phases;
+        if (!timing.step.count()) {
             current.sequence = ++serial; // invalidate the engine's cached pair after a gap
             return 1;
         }
@@ -207,13 +216,14 @@ struct ZeroFrameGenerator {
             return false;
         }
         Barrier(cmd, output.image);
+        interpolated = true;
         ticks[slot] = queue.CurrentTick();
         slot = (slot + 1) % 6;
         return true;
     }
 
     void Remember() {
-        if (!engine || failed) return;
+        if (!engine || failed || !start) return;
         std::swap(history, current);
         std::swap(allocations[0], allocations[2]);
     }

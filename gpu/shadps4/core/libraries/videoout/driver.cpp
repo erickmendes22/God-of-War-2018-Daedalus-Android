@@ -713,6 +713,10 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                            : u32(Gow3Graphics::PresentLimit(Gow3Settings::Get().fps_limit.load(),
                                                             Gow3Settings::Get().applied_engine_fps.load()));
     };
+    // Only the verified 2018 launcher selects exact multiples of its cap.
+    // One master clock avoids losing a full slot to a slightly early wake.
+    const u32 sync_hz = std::getenv("GOW256_VBLANK_LOCK")
+                            ? EmulatorSettings.GetVblankFrequency() : 0;
     u32 frame_limit = current_limit();
     auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
                                     : std::chrono::nanoseconds(0);
@@ -757,10 +761,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
         const auto now = std::chrono::steady_clock::now();
-        const bool flip_slot = !frame_limit || now >= next_flip;
-        if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
+        const bool locked = frame_limit && sync_hz && sync_hz % frame_limit == 0;
+        if (Gow3Graphics::PresentSlot256(vblank_status.count, sync_hz, frame_limit,
+                                         main_port.flip_rate, !frame_limit || now >= next_flip)) {
             const auto request = receive_request();
-            if (request && frame_limit) {
+            if (request && frame_limit && !locked) {
                 next_flip = std::max(next_flip + frame_period, now - frame_period);
             }
             if (!request) {

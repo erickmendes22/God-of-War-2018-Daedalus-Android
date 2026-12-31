@@ -67,11 +67,12 @@ final class SettingsDialog {
         return ("native".equals(out) ? "1080p" : out) +
             ("off".equals(Resolution2018.quality(raw)) ? "" : " · GSR2");
     }
-    // FPS 上限只给运行时 FPS_LIMITS 的取值（gow3_graphics.h 的 FpsLimits：30/60/120/240/0）。
-    // 原来还提供 40/45，但 ParseFpsLimit 把不在表里的值一律映射成 0（不限制），等于"看着限帧、
-    // 实际无限"，因此删除；取值域与 my-docs/gow3/LAUNCHER.md §3.2 及 Home 页 LaunchParams.kt 对齐。
-    private static final String[] FPS_VALUES={"30","60"};
-    private static final String[] FPS_NAMES={"30","60"};
+    private static final String[] FPS_VALUES={"30","40","45","60","90","120"};
+    private static final String[] FPS_NAMES={"30","40","45","60","90","120"};
+    static String fpsLimit(String value) {
+        for (String limit : FPS_VALUES) if (limit.equals(value)) return limit;
+        return "60";
+    }
     /** Snapdragon 8 Gen 2: three Cortex-A510, four Cortex-A715, one Cortex-X3. */
     private static final String[] CORE_NAMES={"Core 0 · efficiency A510 2.0 GHz","Core 1 · efficiency A510 2.0 GHz",
         "Core 2 · efficiency A510 2.0 GHz","Core 3 · performance A715 2.8 GHz","Core 4 · performance A715 2.8 GHz",
@@ -204,7 +205,9 @@ final class SettingsDialog {
                 row.setOrientation(LinearLayout.VERTICAL);
                 row.setPadding(dp(4),dp(10),dp(4),dp(10));
                 TextView caption=new TextView(activity);
-                caption.setTextColor(0xffb1c2cd); caption.setTextSize(13);
+                caption.setTextColor(0xffe5c28b); caption.setTextSize(14);
+                caption.setTypeface(Typeface.SERIF,Typeface.BOLD);
+                caption.setLetterSpacing(.04f);
                 caption.setText(UiText.get(activity,title));row.addView(caption);
                 value=new TextView(activity);
                 value.setTextColor(0xffa6e3f2);value.setTextSize(16);
@@ -245,7 +248,7 @@ final class SettingsDialog {
             quality.update();
         };
         res.onSelect.run();
-        options.group("FPS limit","fps_limit",FPS_NAMES,FPS_VALUES,1);
+        options.group("FPS limit","fps_limit",FPS_NAMES,FPS_VALUES,3);
         options.group("Show FPS","show_fps",new String[]{"Off","On"},new String[]{"0","1"},0);
         options.group("Shadows","gow2018_shadows",new String[]{"All shadows","Sun only","Off"},
                       new String[]{"all","sun","off"},1);
@@ -310,15 +313,10 @@ final class SettingsDialog {
             "1".equals(get("disable_dynamic_shadows",
                            "0".equals(get("effect_dynamic_shadows","1")) ? "1" : "0")));
 
-        // FPS 上限入口：取值域必须与运行时 FPS_LIMITS（gow3_graphics.h 的 FpsLimits：30/60/120/
-        // 240/0）完全一致——ParseFpsLimit 把表外的值（例如旧版提供的 40/45）一律当成 0（不限制），
-        // 给出这类选项等于"看着限帧、实际无限"，所以已删除。另外 120/240 还依赖引擎帧率补丁
-        // （gow3.ini 的 engine_fps），本弹窗不写 engine_fps，实际帧率仍受 PresentLimit 的引擎
-        // 速率约束；Home 页 LaunchParams.kt 的 fps_limit 同此。
         heading(box,"FPS limit");
-        final RadioGroup fpsLimit=choices(box,FPS_NAMES,indexOf(FPS_VALUES,get("fps_limit","60"),1));
+        final RadioGroup fpsLimit=choices(box,FPS_NAMES,indexOf(FPS_VALUES,get("fps_limit","60"),3));
         TextView fpsNote=new TextView(activity); fpsNote.setTextSize(13); fpsNote.setAlpha(0.7f);
-        fpsNote.setText(UiText.get(activity, "Above 30 uses the community frame-rate patch (game timing follows the real frame time)."));
+        fpsNote.setText(UiText.get(activity, "Limits game frames before ZeroFG. Changes apply on the next launch."));
         box.addView(fpsNote);
 
         /* 以下三段已注释掉：写入 gow3.ini 的键在本仓库的 fexdroid 启动链路里没有消费方，勾选后
@@ -440,7 +438,7 @@ final class SettingsDialog {
             box.addView(note);
         }
         TextView restartNote=new TextView(activity); restartNote.setTextSize(13); restartNote.setAlpha(0.7f);
-        restartNote.setText(UiText.get(activity, "For God of War (2018) 1.35 offline play. They switch at once, while you play."));
+        restartNote.setText(UiText.get(activity, "Offline play only. Changes apply immediately on compatible versions."));
         restartNote.setPadding(0,dp(8),0,0);
         box.addView(restartNote);
         ScrollView scroll=new ScrollView(activity); scroll.addView(box);
