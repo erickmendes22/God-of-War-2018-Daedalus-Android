@@ -66,9 +66,13 @@ RGBA = 0x1908
 Source = fun('glShaderSource', None, U, I, P, P)
 Compile = fun('glCompileShader', None, U)
 
-def program(name, reference=None):
+def program(name, reference=None, gaussian_only=False):
     path = reference or Path('gpu/shadps4/video_core/host_shaders/gsr2/sgsr2_' + name + '.comp')
     code = path.read_text().replace('push_constant, std430', 'binding=0, std140').replace('layout(binding = 0) uniform writeonly', 'layout(binding = 0, rgba16f) uniform writeonly').encode()
+    if gaussian_only:
+        # Isolate the R237 arithmetic test from R240's intentional history
+        # change. The full shader is tested separately on the same frames.
+        code = code.replace(b'rectboxmin.x -= margin;', b'').replace(b'rectboxmax.x += margin;', b'')
     v = S(code)
     sid = glCreateShader(0x91b9)
     Source(sid, 1, c.byref(v), None)
@@ -94,6 +98,7 @@ programs = list(map(program, ['convert', 'upscale']))
 gaussian_reference = os.environ.get('GOW236_REFERENCE')
 reference = gaussian_reference or os.environ.get('GOW156_REFERENCE')
 original = program('upscale', Path(reference)) if reference else None
+gaussian = program('upscale', gaussian_only=True) if gaussian_reference else None
 for w, h, ow, oh in [(854,480,1280,720), (754,424,1280,720), (640,360,1280,720),
                      (960,540,1280,720), (960,540,1920,1080), (1280,720,1920,1080)]:
     t = (U * 8)()
@@ -211,6 +216,32 @@ for w, h, ow, oh in [(854,480,1280,720), (754,424,1280,720), (640,360,1280,720),
     cleared = run(9, 0, 0, (1, 1), 0)
     assert np.max(abs(cleared[:,:,:3] - [.32,.42,.50])) < .004
     print("highlight delta",w,ow,delta.mean(),delta.max(),sparkle[-1].mean())
+    # Optional device replay. Colour and jitter are captured. Depth is
+    # constant and motion zero to isolate the stationary-surface response.
+    capture = os.environ.get('GOW240_CAPTURE')
+    if capture and w==854 and h==480:
+        root = Path(capture)
+        jitter = [(0.4375,-0.2407),(-0.4688,0.0926),(0.0312,0.4259)]
+        # The first GSR output seeds the next history in YCoCg space.
+        ref = next(root.glob('fsr106_gsr2_1_seq5911_1280x720_vk97_64bpp.raw'))
+        rgb = np.fromfile(ref,'<f2').reshape(oh,ow,4).astype('f')
+        r,g,b = rgb[:,:,0],rgb[:,:,1],rgb[:,:,2]
+        seed = np.zeros_like(rgb)
+        seed[:,:,0] = .25*(r+2*g+b)
+        seed[:,:,1] = .5*(r-b)
+        seed[:,:,2] = g-seed[:,:,0]
+        store(6,seed)
+        snow = []
+        for frame,(jx,jy) in enumerate(jitter[1:],1):
+            raw = next(root.glob(f'fsr106_input_{frame+1}_seq{5911+frame}_854x480_vk97_64bpp.raw'))
+            store(0,np.fromfile(raw,'<f2').reshape(h,w,4).astype('f'))
+            tile = run(frame,jx,jy,(1,1),int(frame==0))[388:490,838:995,:3]
+            snow.append(tile.mean(axis=2))
+        delta = abs(snow[0]-snow[1])
+        # R237 on this fixture averaged .003225, p99 .03123.
+        assert delta.mean()<.0025 and np.percentile(delta,99)<.0313
+        assert abs(np.mean(snow)-.59329)<.001
+        print("snow",delta.mean(),np.percentile(delta,99),delta.max(),np.mean(snow))
     if original is not None:
         rng = np.random.default_rng(156)
         candidate = programs[1]
@@ -221,10 +252,17 @@ for w, h, ow, oh in [(854,480,1280,720), (754,424,1280,720), (640,360,1280,720),
             scale = {'static': 0., 'out_of_bounds': 3.}.get(case, 0.05)
             store(2, (rng.random(a.shape, dtype='f') - 0.5) * scale)
             results = []
-            for variant in (original, candidate):
+            for variant in ((original, gaussian, candidate) if gaussian_reference else (original, candidate)):
                 programs[1] = variant
                 output = run(0, .25, -.13, (1, 1), int(case == 'reset'))
                 results.append((output, read(6)))
+            if gaussian_reference:
+                current = results.pop()
+                for channel,(before,after) in enumerate(zip(results[1],current)):
+                    # Luma only. No change on cuts, no history chroma edits.
+                    if case=='reset': assert np.array_equal(before,after)
+                    if channel: assert np.array_equal(before[:,:,1:],after[:,:,1:])
+                    assert np.max(abs(before-after)) <= 3/255 + 2**-11
             for before, after in zip(*results):
                 if gaussian_reference:
                     error = np.abs(before-after)

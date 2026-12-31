@@ -293,18 +293,27 @@ void main()
     rectboxmax = min(rectboxmax, boxmax);
     rectboxmin = max(rectboxmin, boxmin);
 
-    // The old blend selected either the clamped sample or an in-range
-    // copy of that same sample. Reuse it and preserve the alpha limit.
-    vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
+    // Preserve the original alpha and chroma rejection tests.
     bool clipped = any(lessThan(HistoryColor, rectboxmin)) || any(greaterThan(HistoryColor, rectboxmax));
+    // Subpixel jitter can push low-contrast snow just outside the
+    // current box. Limit the extra history range to 3 SDR luma steps,
+    // only for stationary surfaces with valid depth and local detail.
+    float stable = (!discardHistory && depthfactor < 0.01)
+        ? clamp(1.0 - 2.0 * motion_viewport_len, 0.0, 1.0) : 0.0;
+    float spanY = rectboxmax.x - rectboxmin.x;
+    float detail = clamp(min(spanY * 128.0, 2.0 - spanY * 12.0), 0.0, 1.0);
+    float margin = stable * detail * clamp(1.0 - 8.0 * abs(HistoryColor.x - Upsampledcw.x), 0.0, 1.0)
+                 * (3.0 / 255.0);
+    rectboxmin.x -= margin;
+    rectboxmax.x += margin;
+    vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
     HistoryColor = clampedcolor;
     basealpha = clipped ? min(basealpha, 0.1f) : basealpha;
 
     ////blend color
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
     float alpha = clamp(Upsampledcw.w / alphasum + float(discardHistory), 0.0, 1.0);
-    if (!discardHistory && depthfactor < 0.01 && motion_viewport_len < 0.5)
-        alpha *= 1.0 - 0.6 * glint * (1.0 - 2.0 * motion_viewport_len);
+    alpha *= 1.0 - 0.6 * glint * stable;
     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
 
     imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, Wfactor));
