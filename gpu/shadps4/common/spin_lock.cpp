@@ -35,7 +35,11 @@ namespace Common {
 
 void SpinLock::lock() {
     while (lck.test_and_set(std::memory_order_acquire)) {
-        ThreadPause();
+        // Page invalidations can hold this lock across mprotect. Poll with
+        // shared loads until release, then compete with an acquire RMW.
+        do {
+            ThreadPause();
+        } while (lck.test(std::memory_order_relaxed));
     }
 }
 

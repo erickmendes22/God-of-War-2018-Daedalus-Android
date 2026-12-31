@@ -234,24 +234,34 @@ bool StreamBuffer::PrepareMap(u64 size, u64 alignment, bool allow_wait) {
         return false;
     }
 
-    if (alignment > 0) {
-        offset = Common::AlignUp(offset, alignment);
-    }
-
-    if (offset + size > this->size_bytes) {
-        // The buffer would overflow, save the amount of used watches and reset the state.
+    // A failed nonblocking probe must leave the tail available for smaller
+    // uploads. Check the prefix of the new lap before swapping watch lists.
+    const u64 aligned = alignment ? Common::AlignUp(offset, alignment) : offset;
+    if (aligned > size_bytes - size) {
+        size_t completed = 0;
+        u64 bound = 0;
+        if (!allow_wait) {
+            while (completed < current_watch_cursor && bound < size) {
+                const auto& watch = current_watches[completed];
+                // The current submission has not been sent. Avoid a Vulkan
+                // timeline query for every busy block in a streaming burst.
+                if (watch.tick == scheduler.CurrentTick() || !scheduler.IsFree(watch.tick)) {
+                    return false;
+                }
+                bound = watch.upper_bound;
+                ++completed;
+            }
+        }
         invalidation_mark = current_watch_cursor;
         current_watch_cursor = 0;
         offset = 0;
-
-        // Swap watches and reset waiting cursors.
         std::swap(previous_watches, current_watches);
-        wait_cursor = 0;
-        wait_bound = 0;
-    }
-
-    if (!WaitPendingOperations(offset + size, allow_wait)) {
-        return false;
+        wait_cursor = completed;
+        wait_bound = bound;
+        if (allow_wait) WaitPendingOperations(size, true);
+    } else {
+        if (!WaitPendingOperations(aligned + size, allow_wait)) return false;
+        offset = aligned;
     }
 
     mapped_size = size;
@@ -315,6 +325,7 @@ bool StreamBuffer::WaitPendingOperations(u64 requested_upper_bound, bool allow_w
     }
     while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
         auto& watch = previous_watches[wait_cursor];
+        if (!allow_wait && watch.tick == scheduler.CurrentTick()) return false;
         if (!scheduler.IsFree(watch.tick)) {
             if (!allow_wait) return false;
             scheduler.Wait(watch.tick);
