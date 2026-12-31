@@ -296,7 +296,7 @@ void main()
     // Preserve the original alpha and chroma rejection tests.
     bool clipped = any(lessThan(HistoryColor, rectboxmin)) || any(greaterThan(HistoryColor, rectboxmax));
     // Subpixel jitter can push low-contrast snow just outside the
-    // current box. Limit the extra history range to 3 SDR luma steps,
+    // current box. Limit the correction to 3 SDR luma steps,
     // only for stationary surfaces with valid depth and local detail.
     float stable = (!discardHistory && depthfactor < 0.01)
         ? clamp(1.0 - 2.0 * motion_viewport_len, 0.0, 1.0) : 0.0;
@@ -304,8 +304,8 @@ void main()
     float detail = clamp(min(spanY * 128.0, 2.0 - spanY * 12.0), 0.0, 1.0);
     float margin = stable * detail * clamp(1.0 - 8.0 * abs(HistoryColor.x - Upsampledcw.x), 0.0, 1.0)
                  * (3.0 / 255.0);
-    rectboxmin.x -= margin;
-    rectboxmax.x += margin;
+
+    float historyY = HistoryColor.x;
     vec3 clampedcolor = clamp(HistoryColor, rectboxmin, rectboxmax);
     HistoryColor = clampedcolor;
     basealpha = clipped ? min(basealpha, 0.1f) : basealpha;
@@ -314,7 +314,10 @@ void main()
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
     float alpha = clamp(Upsampledcw.w / alphasum + float(discardHistory), 0.0, 1.0);
     alpha *= 1.0 - 0.6 * glint * stable;
+    // Bound the complete luma correction, including the blend, to the
+    // same three steps. Avoid amplifying jitter when chroma alone clipped.
     Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
+    Upsampledcw.x += clamp(0.8 * (historyY - Upsampledcw.x), -margin, margin);
 
     imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, Wfactor));
 

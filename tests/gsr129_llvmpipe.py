@@ -70,9 +70,9 @@ def program(name, reference=None, gaussian_only=False):
     path = reference or Path('gpu/shadps4/video_core/host_shaders/gsr2/sgsr2_' + name + '.comp')
     code = path.read_text().replace('push_constant, std430', 'binding=0, std140').replace('layout(binding = 0) uniform writeonly', 'layout(binding = 0, rgba16f) uniform writeonly').encode()
     if gaussian_only:
-        # Isolate the R237 arithmetic test from R240's intentional history
+        # Isolate the R237 arithmetic test from R243 temporal history
         # change. The full shader is tested separately on the same frames.
-        code = code.replace(b'rectboxmin.x -= margin;', b'').replace(b'rectboxmax.x += margin;', b'')
+        code = code.replace(b'Upsampledcw.x += clamp(0.8 * (historyY - Upsampledcw.x), -margin, margin);', b'')
     v = S(code)
     sid = glCreateShader(0x91b9)
     Source(sid, 1, c.byref(v), None)
@@ -238,8 +238,8 @@ for w, h, ow, oh in [(854,480,1280,720), (754,424,1280,720), (640,360,1280,720),
             tile = run(frame,jx,jy,(1,1),int(frame==0))[388:490,838:995,:3]
             snow.append(tile.mean(axis=2))
         delta = abs(snow[0]-snow[1])
-        # R237 on this fixture averaged .003225, p99 .03123.
-        assert delta.mean()<.0025 and np.percentile(delta,99)<.0313
+        # R241 on this fixture averaged .002230, p99 .02669.
+        assert delta.mean()<.0018 and np.percentile(delta,99)<.027
         assert abs(np.mean(snow)-.59329)<.001
         print("snow",delta.mean(),np.percentile(delta,99),delta.max(),np.mean(snow))
     if original is not None:
