@@ -3,6 +3,7 @@
 #include "driver_cache_file.h"
 #include <unordered_set>
 #include <array>
+#include "gow234_sizes.h"
 #include <cstring>
 
 namespace Gow196 {
@@ -40,7 +41,7 @@ struct Progress {
 
     // LP64 v13 only. The three fixed-capacity vertex arrays serialize
     // uninitialized tails. Never hash those bytes into a resume decision.
-    static Tag Stable(std::span<const std::uint8_t> data) {
+    static Tag BaseStable(std::span<const std::uint8_t> data) {
         Tag version{};
         if (data.size()!=1612) return Checksum(data);
         std::memcpy(&version,data.data(),8);
@@ -61,9 +62,17 @@ struct Progress {
         return Checksum(copy);
     }
 
+    static Tag Stable(std::span<const std::uint8_t> bytes) {
+        const auto base=BaseStable(bytes);
+        if (!Gow234::specialized(bytes)) return base;
+        auto tag=Mix(base,234);
+        for (auto size : Gow234::sizes) tag=Mix(Mix(tag,size.w),size.h);
+        return tag;
+    }
+
     bool ReuseBlob(Tag key,std::span<const std::uint8_t> bytes) {
         if (!enabled || prior.empty()) return false;
-        if (!prior.contains(key) && !prior.contains(Checksum(bytes))) return false;
+        if (!prior.contains(key) && (Gow234::specialized(bytes) || !prior.contains(Checksum(bytes)))) return false;
         done.insert(key);
         return true;
     }

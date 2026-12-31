@@ -48,6 +48,12 @@ class R73(unittest.TestCase):
         lines = subprocess.check_output(['sh','-eu','-c',POLICY],env=env,text=True)
         return dict(s.split('=',1) for s in lines.splitlines() if '=' in s)
 
+    def test_low_mode_home_shared_across_sizes(self):
+        homes = {Path(self.launch(GOW111_NO_TAA=size)['GOW123_ROOT']).parent
+                 for size in ('640x360','754x424','854x480','960x540','1280x720','1920x1080')}
+        self.assertEqual(len(homes), 1)
+        self.assertNotIn(Path(self.launch()['GOW123_ROOT']).parent, homes)
+
     def stage(self, title=cache.TITLE):
         env = self.launch()
         for key in (*FLAGS, 'GOW109_CACHE','GOW74_DISABLE'):

@@ -92,8 +92,8 @@ programs = list(map(program, ['convert', 'upscale']))
 # Optional R155 baseline, supplied as a local path to sgsr2_upscale.comp.
 reference = os.environ.get('GOW156_REFERENCE')
 original = program('upscale', Path(reference)) if reference else None
-for w, h in [(854, 480), (754, 424), (640, 360), (960, 540)]:
-    ow, oh = (1280, 720)
+for w, h, ow, oh in [(854,480,1280,720), (754,424,1280,720), (640,360,1280,720),
+                     (960,540,1280,720), (960,540,1920,1080), (1280,720,1920,1080)]:
     t = (U * 8)()
     glGenTextures(8, t)
     formats = [0x881a, 0x822e, 0x822f, 0x881a, 0x8236, 0x881a, 0x881a, 0x881a]
@@ -144,7 +144,7 @@ for w, h in [(854, 480), (754, 424), (640, 360), (960, 540)]:
                 bind(k, j + 2)
             for j, k in enumerate([[3, 4], [7, 11 - prev]][i]):
                 glBindImageTexture(j, t[k], 0, 0, 0, 0x88ba, formats[k])
-            glDispatchCompute(*([(w + 7) // 8, (h + 7) // 8] if not i else [160, 90]), 1)
+            glDispatchCompute(*([(w + 7) // 8, (h + 7) // 8] if not i else [(ow + 7) // 8, (oh + 7) // 8]), 1)
             glMemoryBarrier(4294967295)
             check()
         img = read(7)
@@ -200,6 +200,6 @@ for w, h in [(854, 480), (754, 424), (640, 360), (960, 540)]:
                 results.append((output, read(6)))
             for before, after in zip(*results):
                 assert np.array_equal(before, after), (w, case, np.max(abs(before-after)))
-    print(w, h, 'OK', flush=True)
+    print(w, h, ow, oh, 'OK', flush=True)
     glDeleteTextures(8, t)
     glDeleteBuffers(1, c.byref(cb))

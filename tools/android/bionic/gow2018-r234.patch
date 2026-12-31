@@ -1,0 +1,250 @@
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -41,7 +41,7 @@
+ #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ #include "gow47_spv.h"
+-#include "gow57_schedule.h"
++#include "gow234_variants.h"
+ #include "gow49_capture.h"
+ #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
+ #include "gow138_ram.h"
+@@ -739,6 +739,16 @@
+         return false;
+     }
+
++    if (std::getenv("GOW3_PRECOMPILE_ONLY") && sel.infos[0]->pgm_hash==Gow234::tiles &&
++        !Gow234::variants.build(compute_key.value,[&](const auto& words) {
++            auto [result,module]=instance.GetDevice().createShaderModuleUnique(
++                vk::ShaderModuleCreateInfo{.codeSize=words.size()*sizeof(u32),.pCode=words.data()});
++            if (result!=vk::Result::eSuccess) return false;
++            auto data=sdata;
++            ComputePipeline extra(instance,scheduler,desc_heap,profile,*pipeline_cache,
++                                  compute_key,*sel.infos[0],*module,data,true);
++            return true;
++        })) return false;
+     const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
+     if (!is_new) return false;
+
+@@ -764,7 +774,11 @@
+                                                        *sel.infos[0], sel.modules[0], sdata, true);
+         // Offline never submits guest commands. Only the cache, modules and
+         // key reservations need to survive until the final checkpoint.
+-        if (std::getenv("GOW3_PRECOMPILE_ONLY")) it.value().reset();
++        if (std::getenv("GOW3_PRECOMPILE_ONLY")) {
++            const bool failed=it.value()->failed234;
++            it.value().reset();
++            if (failed) return false;
++        }
+     }
+
+     sel.infos.fill(nullptr);
+@@ -854,6 +868,21 @@
+         if (sel.infos[stage_idx] && sel.modules[stage_idx])
+             known.emplace(hash,WarmStage116{sel.infos[stage_idx],sel.modules[stage_idx],sel.fetch_shader});
+     }
++
++    // Compile the additional modules synchronously into the same Vulkan cache.
++    // Only the active module may enter a queue or the live pipeline map.
++    if (std::getenv("GOW3_PRECOMPILE_ONLY") && sel.infos[0] && sel.infos[0]->pgm_hash==Gow234::sky &&
++        !Gow234::variants.build(sel.graphics_key.stage_hashes[0],[&](const auto& words) {
++            auto [result,module]=instance.GetDevice().createShaderModuleUnique(
++                vk::ShaderModuleCreateInfo{.codeSize=words.size()*sizeof(u32),.pCode=words.data()});
++            if (result!=vk::Result::eSuccess) return false;
++            auto modules=sel.modules;
++            modules[0]=*module;
++            auto data=sdata;
++            GraphicsPipeline extra(instance,scheduler,desc_heap,profile,sel.graphics_key,
++                *pipeline_cache,sel.infos,sel.runtime_infos,sel.fetch_shader,modules,data,true);
++            return !Gow180::rejected;
++        })) return false;
+
+     if (seed173 && sdata.tcs.empty() && sdata.tes.empty()) {
+         static const std::array<Shader::RuntimeInfo,MaxShaderStages> unused{};
+@@ -958,7 +987,10 @@
+     }
+
+     Gow47::Prepare(spv, program->info.pgm_hash, perm_idx);
+-    Gow57::prepare(spv, program->info.pgm_hash);
++    if (std::getenv("GOW3_PRECOMPILE_ONLY"))
++        Gow234::variants.prepare(expected,program->info.pgm_hash,spv);
++    else
++        Gow57::prepare(spv, program->info.pgm_hash);
+     Gow49::Remember(program->info.pgm_hash, perm_idx, spv);
+     // Permutation hash depends on shader variation index. To prevent collisions, we need insert it
+     // at the exact position rather than append
+@@ -1059,6 +1091,8 @@
+
+ PipelineCache::WarmUpResult PipelineCache::WarmUp(
+     const std::function<void(u32, u32)>& progress) {
++    Gow234::variants.extra.clear();
++    SCOPE_EXIT { Gow234::variants.extra.clear(); };
+     missingProfile137 = false;
+     const auto cold137 = [&]() -> WarmUpResult {
+         if (!hostCount137 || Gow123::Root() || !std::getenv("GOW3_PRECOMPILE_ONLY")) return {};
+@@ -1304,6 +1338,10 @@
+             if (version!=Serialization::PipelineKeyVersion || kind) continue;
+             if (pair.fragment) {
+                 if (!scratch224) {
++                    if (stage202.info->pgm_hash==Gow234::sky) {
++                        Gow47::Prepare(stage202.spv,Gow234::sky,0);
++                        Gow234::variants.prepare(pair.fragment->id,Gow234::sky,stage202.spv);
++                    }
+                     vk::ShaderModuleCreateInfo ci{.codeSize=stage202.spv.size()*sizeof(u32),
+                                                    .pCode=stage202.spv.data()};
+                     auto [result,module]=instance.GetDevice().createShaderModuleUnique(ci);
+@@ -1429,7 +1467,7 @@
+         std::fprintf(stderr,"GOW165 offline released=%u read=%u expected=%u\n",
+                      num_pipelines,num_total_pipelines,expected);
+         // A key missed by the walk must prevent publishing a partial cache.
+-        num_total_pipelines = std::max(num_total_pipelines,expected);
++        num_total_pipelines = std::max(num_total_pipelines,expected) + Gow234::hostFailures.load();
+     }
+     Gow181::Report();
+     Gow123::Warm(num_pipelines, num_total_pipelines);
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.cpp
+@@ -6,6 +6,7 @@
+ #include <cstdlib>
+ #include <cstdio>
+ #include "gow2018_decode.h"
++#include "gow234_sizes.h"
+
+ #include "shader_recompiler/info.h"
+ #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+@@ -115,26 +116,41 @@
+             valid=bindings[i].binding==i && bindings[i].descriptorCount==1 && bindings[i].descriptorType==type;
+         }
+         if (valid) {
+-            const auto words=Gow2018::Decode(w,h,false,true);
+-            auto shader=device.createShaderModuleUnique(vk::ShaderModuleCreateInfo{
++            const auto buildSpatial=[&](unsigned width,unsigned height) -> vk::UniquePipeline {
++                const auto words=Gow2018::Decode(width,height,false,true);
++                auto shader=device.createShaderModuleUnique(vk::ShaderModuleCreateInfo{
+                 .codeSize=words.size()*sizeof(u32),.pCode=words.data()});
+-            if (shader.result==vk::Result::eSuccess) {
++                if (shader.result!=vk::Result::eSuccess) return {};
+                 auto spatial=Gow123::CreatePipeline(vk::ComputePipelineCreateInfo{
+                     .stage={.stage=vk::ShaderStageFlagBits::eCompute,.module=*shader.value,.pName="main"},
+                     .layout=*pipeline_layout}, "spatial", [&](const auto& ci) {
+                     return device.createComputePipelineUnique(pipeline_cache,ci);
+                 });
+-                if (boot159 && spatial.result==vk::Result::eSuccess) {
+-                    recovery159 = std::move(spatial.value);
++                if (spatial.result!=vk::Result::eSuccess) return {};
++                return std::move(spatial.value);
++            };
++            if (size111 && preloading && std::getenv("GOW3_PRECOMPILE_ONLY")) {
++                for (auto size : Gow234::sizes) {
++                    if (size.w==w && size.h==h) continue;
++                    if (!buildSpatial(size.w,size.h)) {
++                        failed234=true;
++                        return;
++                    }
++                }
++            }
++            if (auto active=buildSpatial(w,h)) {
++                if (boot159) {
++                    recovery159 = std::move(active);
+                     startup159 = std::make_shared<Gow159::Boot>();
+-                } else if (spatial.result==vk::Result::eSuccess) {
+-                    pipeline=std::move(spatial.value);
++                } else {
++                    pipeline=std::move(active);
+                     spatial111=true;
+                     std::fprintf(stderr,"GOW111 TAA=off spatial=1 history=0 preload=%d\n",int(preloading));
+                     return;
+                 }
+             }
+         }
++        if (valid && size111 && preloading) failed234=true;
+         if (boot159)
+             std::fprintf(stderr,"GOW159 native recovery available=%d\n",int(bool(startup159)));
+         else std::fprintf(stderr,"GOW111 TAA fallback layout=%d images=%zu buffers=%zu\n",
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_compute_pipeline.h
+@@ -63,6 +63,7 @@
+         return {};
+     }
+     ~ComputePipeline();
++    bool failed234{};
+     bool Spatial111() const { return spatial111; }
+     const auto& Startup159() const { return startup159; }
+     vk::Pipeline Recovery159() const { return *recovery159; }
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
+@@ -6,6 +6,7 @@
+ #include "video_core/renderer_vulkan/ui_composition.h"
+
+ #include "gow2018_decode.h"
++#include "gow234_sizes.h"
+ #include "video_core/host_shaders/sgsr2_convert_comp.h"
+ #include "video_core/host_shaders/sgsr2_upscale_comp.h"
+ #include <algorithm>
+@@ -446,16 +447,15 @@
+ // The post process pass, decoder and GSR2 have fully specified layouts even
+ // before the first guest command buffer. Never synthesize guest descriptors.
+ u32 TemporalUpscaler::Prepare137() {
+-    unsigned w=0,h=0;
+-    const auto* res=std::getenv("GOW3_RENDER_RES");
+-    if (!gow_fsr || !res || std::sscanf(res,"%ux%u",&w,&h)!=2 || !w || !h) return 0;
+     const auto device=instance.GetDevice();
++    Gow234::hostFailures=0;
+     u32 built=0;
+-    if (std::getenv("GOW2018_GSR2") && instance.MaxPushDescriptors()>=5 &&
++    if (instance.MaxPushDescriptors()>=5 &&
+         (instance.GetPhysicalDevice().getFormatProperties(vk::Format::eR16G16B16A16Sfloat).optimalTilingFeatures &
+          vk::FormatFeatureFlagBits::eSampledImageFilterLinear)) {
+         Gsr129 tmp;
+         if (BuildGsr137(tmp)) built+=2;
++        else ++Gow234::hostFailures;
+     }
+     if (instance.MaxPushDescriptors()>=2) {
+         const std::array<vk::DescriptorSetLayoutBinding,3> bindings{{
+@@ -473,24 +473,28 @@
+         auto gow_decode_layout = Check(device.createPipelineLayoutUnique({
+             .setLayoutCount=1,.pSetLayouts=&*gow_decode_set,
+         }));
+-        const auto words = Gow2018::Decode(w,h);
+-        const auto module = CompileSPV(words,device);
+-        auto made = device.createComputePipelineUnique(hostCache137,vk::ComputePipelineCreateInfo{
+-            .stage={.stage=vk::ShaderStageFlagBits::eCompute,.module=module,.pName="main"},
+-            .layout=*gow_decode_layout,
+-        });
+-        device.destroyShaderModule(module);
+-        if (made.result != vk::Result::eSuccess) return built;
+-        ++built;
+-        if (instance.MaxPushDescriptors()>=3 && instance.IsStorageImageWriteWithoutFormatEnabled()) {
+-            const auto spatial=Gow2018::Decode(w,h,true);
+-            const auto shader=CompileSPV(spatial,device);
+-            auto fused=device.createComputePipelineUnique(hostCache137,vk::ComputePipelineCreateInfo{
+-                .stage={.stage=vk::ShaderStageFlagBits::eCompute,.module=shader,.pName="main"},
+-                .layout=*gow_decode_layout});
+-            device.destroyShaderModule(shader);
+-            if (fused.result==vk::Result::eSuccess) ++built;
+-        }
++        for (const auto [w,h] : Gow234::sizes) {
++            const auto words = Gow2018::Decode(w,h);
++            const auto module = CompileSPV(words,device);
++            auto made = device.createComputePipelineUnique(hostCache137,vk::ComputePipelineCreateInfo{
++                .stage={.stage=vk::ShaderStageFlagBits::eCompute,.module=module,.pName="main"},
++                .layout=*gow_decode_layout,
++            });
++            device.destroyShaderModule(module);
++            if (made.result != vk::Result::eSuccess) { ++Gow234::hostFailures; continue; }
++            ++built;
++            if (instance.MaxPushDescriptors()>=3 && instance.IsStorageImageWriteWithoutFormatEnabled()) {
++                const auto spatial=Gow2018::Decode(w,h,true);
++                const auto shader=CompileSPV(spatial,device);
++                auto fused=device.createComputePipelineUnique(hostCache137,vk::ComputePipelineCreateInfo{
++                    .stage={.stage=vk::ShaderStageFlagBits::eCompute,.module=shader,.pName="main"},
++                    .layout=*gow_decode_layout});
++                device.destroyShaderModule(shader);
++                if (fused.result==vk::Result::eSuccess) ++built;
++                else ++Gow234::hostFailures;
++            }
++        }
++        std::fprintf(stderr,"GOW234 host sizes=6 built=%u failed=%u\n",built,Gow234::hostFailures.load());
+     }
+     return built;
+ }

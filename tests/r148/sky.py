@@ -5,7 +5,7 @@ root=Path(__file__).resolve().parents[2]
 code=(root/'gpu/shadps4/video_core/renderer_vulkan/gow57_schedule.h').read_text()
 body=code[code.index('    std::vector<W> ops,constants;',code.index('inline bool sky95(')):code.index('    auto out=code;',code.index('inline bool sky95('))]
 fixture=code[:code.index('inline bool movable')]+'''
-bool fixture(){
+bool fixture(const Gow234::Size* size=nullptr){
     W code[]={0,0,0,1125};
 '''+body+'''
     fwrite(constants.data(),4,constants.size(),stdout);
@@ -13,7 +13,12 @@ bool fixture(){
     return true;
 }
 }
-int main(){ return Gow57::fixture()?0:1; }
+int main(int argc,char** argv){
+    if(argc==1) return Gow57::fixture()?0:1;
+    for(const auto& size:Gow234::sizes)
+        if(size.h==unsigned(std::atoi(argv[1]))) return Gow57::fixture(&size)?0:1;
+    return 2;
+}
 '''
 def parse(data):
     words=struct.unpack('<%dI'%(len(data)//4),data)
@@ -80,6 +85,8 @@ with tempfile.TemporaryDirectory() as folder:
     sp.run(['c++','-std=c++20','-I',root/'gpu/shadps4/video_core/renderer_vulkan','-x','c++','-','-o',exe],input=fixture,text=True,check=True)
     for w,h in [(640,360),(754,424),(854,480),(960,540),(1280,720),(1920,1080)]:
         ops=parse(sp.check_output([exe],env={('GOW148_SKY_NATIVE' if h==1080 else 'GOW129_VIEWPORT'):f'{w}x{h}'}))
+        # Offline variants must match live output even under another preset.
+        assert parse(sp.check_output([exe,str(h)],env={'GOW129_VIEWPORT':'854x480'}))==ops
         programs[w,h]=ops
         step=(13*h+360)//720
         a,b=(.1,.2,.3,10000.),(.3,.4,.5,-10000.)

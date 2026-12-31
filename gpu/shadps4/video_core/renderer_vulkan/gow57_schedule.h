@@ -8,6 +8,7 @@
 #include <vector>
 #include <initializer_list>
 #include <cstring>
+#include "gow234_sizes.h"
 #include "gow161_gpu.h"
 #include "gow_hdr_overlay.h"
 #include "gow162_gpu.h"
@@ -386,7 +387,7 @@ inline bool apply91(std::vector<W>& code,uint64_t id) {
 // The HDR alpha channel carries signed view depth. Only repair pixels
 // whose exact material tag identifies clear sky. Preserve signed effects.
 // Work on the original module before scheduling, for both cold and warm loads.
-inline bool sky95(std::vector<W>& code) {
+inline bool sky95(std::vector<W>& code, const Gow234::Size* size=nullptr) {
     if(code.size()!=7187 || code[3]!=1125) return false;
     W sig=2166136261u;
     for(W w:code) sig=(sig^w)*16777619u;
@@ -434,7 +435,8 @@ inline bool sky95(std::vector<W>& code) {
     const char* res=std::getenv("GOW148_SKY_NATIVE");
     if (!res) res=std::getenv("GOW129_VIEWPORT");
     if (!res && std::getenv("GOW2018_FSR")) res=std::getenv("GOW3_RENDER_RES");
-    if (res) {
+    if (size) { w=size->w; h=size->h; }
+    else if (res) {
         if (std::sscanf(res,"%ux%u",&w,&h)!=2 || !((w==1920&&h==1080)||(w==1280&&h==720)||(w==754&&h==424) || (w==854&&h==480)||
             (w==960&&h==540)||(w==640&&h==360))) return false;
     }
@@ -742,7 +744,7 @@ inline bool candidate(uint64_t id) {
     for(auto entry:entries)if(entry.shader==id)return true;
     return false;
 }
-inline void prepareOriginal(std::vector<W>& code,uint64_t id) {
+inline void prepareOriginal(std::vector<W>& code,uint64_t id,const Gow234::Size* size=nullptr) {
     if (id==0x1c4a6ec1ULL) {
         if (code.size()==28839 && code[3]==4488 && code[6708]==((4u<<16)|168u) &&
             code[6710]==4485 && code[6711]==352) {
@@ -753,8 +755,8 @@ inline void prepareOriginal(std::vector<W>& code,uint64_t id) {
         std::fprintf(stderr,"GOW228 lighting row guard=%d words=%zu\n",int(guarded),code.size());
         if (guarded) return;
     }
-    if(useSky95(id) && sky95(code)) return;
-    if (tiles58(id)) {
+    if((size ? id==Gow234::sky : useSky95(id)) && sky95(code,size)) return;
+    if (size ? id==Gow234::tiles && size->h!=1080 : tiles58(id)) {
         const bool patched = remap58(code);
         std::fprintf(stderr, "GOW58 tile list shader=%08x remapped=%d words=%zu\n",
                      W(id), int(patched), code.size());
@@ -783,10 +785,10 @@ inline void prepareOriginal(std::vector<W>& code,uint64_t id) {
         std::fprintf(stderr,"GOW57 original shader=%08x words=%zu\n",W(id),code.size());
 }
 
-inline void prepare(std::vector<W>& code,uint64_t id) {
+inline void prepare(std::vector<W>& code,uint64_t id,const Gow234::Size* size=nullptr) {
     if (id==0x2b5ba6df && std::getenv("GOW111_NO_TAA")) return;
     const bool overlay=id==0xa78f6982ULL && GowHdrOverlay::matches(code);
-    prepareOriginal(code,id);
+    prepareOriginal(code,id,size);
     // Run after the original fingerprint-dependent sky repair / scheduling.
     if (overlay && GowHdrOverlay::insert(code))
         std::fprintf(stderr,"GOW HDR overlay guard active layers=2\n");
