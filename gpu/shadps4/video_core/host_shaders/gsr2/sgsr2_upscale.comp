@@ -117,6 +117,10 @@ void main()
     topRight = textureGather(YCoCgColor, gatherCoord + vec2(params.renderSizeRcp.x, 0.0)).yz;
     bottomLeft = textureGather(YCoCgColor, gatherCoord + vec2(0.0, params.renderSizeRcp.y)).xy;
 
+    // Gaussian weights are separable. The common centre weight cancels
+    // when normalizing both moments. xy are +X/+Y and zw are -X/-Y.
+    vec4 axisWeight = exp(curvebias * (1.0 + vec4(2.0,2.0,-2.0,-2.0)
+                                      * srcpos_srcOutputPos.xyxy));
     vec3 rectboxmin;
     vec3 rectboxmax;
     {
@@ -126,7 +130,7 @@ void main()
         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
         float weight = FastLanczos(base);
         Upsampledcw += vec4(samplecolor * weight, weight);
-        float boxweight = exp(baseoffset_dot * curvebias);
+        float boxweight = axisWeight.y;
         rectboxmin = samplecolor;
         rectboxmax = samplecolor;
         vec3 wsample = samplecolor * boxweight;
@@ -141,7 +145,7 @@ void main()
         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
         float weight = FastLanczos(base);
         Upsampledcw += vec4(samplecolor * weight, weight);
-        float boxweight = exp(baseoffset_dot * curvebias);
+        float boxweight = axisWeight.x;
         rectboxmin = min(rectboxmin, samplecolor);
         rectboxmax = max(rectboxmax, samplecolor);
         vec3 wsample = samplecolor * boxweight;
@@ -156,7 +160,7 @@ void main()
         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
         float weight = FastLanczos(base);
         Upsampledcw += vec4(samplecolor * weight, weight);
-        float boxweight = exp(baseoffset_dot * curvebias);
+        float boxweight = axisWeight.z;
         rectboxmin = min(rectboxmin, samplecolor);
         rectboxmax = max(rectboxmax, samplecolor);
         vec3 wsample = samplecolor * boxweight;
@@ -171,7 +175,7 @@ void main()
         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
         float weight = FastLanczos(base);
         Upsampledcw += vec4(samplecolor * weight, weight);
-        float boxweight = exp(baseoffset_dot * curvebias);
+        float boxweight = 1.0;
         rectboxmin = min(rectboxmin, samplecolor);
         rectboxmax = max(rectboxmax, samplecolor);
         vec3 wsample = samplecolor * boxweight;
@@ -186,7 +190,7 @@ void main()
         float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
         float weight = FastLanczos(base);
         Upsampledcw += vec4(samplecolor * weight, weight);
-        float boxweight = exp(baseoffset_dot * curvebias);
+        float boxweight = axisWeight.w;
         rectboxmin = min(rectboxmin, samplecolor);
         rectboxmax = max(rectboxmax, samplecolor);
         vec3 wsample = samplecolor * boxweight;
@@ -204,7 +208,7 @@ void main()
             float base = clamp(baseoffset_dot * kernelbias2, 0.0, 1.0);
             float weight = FastLanczos(base);
             Upsampledcw += vec4(samplecolor * weight, weight);
-            float boxweight = exp(baseoffset_dot * curvebias);
+            float boxweight = axisWeight.x * axisWeight.y;
             rectboxmin = min(rectboxmin, samplecolor);
             rectboxmax = max(rectboxmax, samplecolor);
             vec3 wsample = samplecolor * boxweight;
@@ -219,7 +223,7 @@ void main()
             float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
             float weight = FastLanczos(base);
             Upsampledcw += vec4(samplecolor * weight, weight);
-            float boxweight = exp(baseoffset_dot * curvebias);
+            float boxweight = axisWeight.z * axisWeight.y;
             rectboxmin = min(rectboxmin, samplecolor);
             rectboxmax = max(rectboxmax, samplecolor);
             vec3 wsample = samplecolor * boxweight;
@@ -234,7 +238,7 @@ void main()
             float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
             float weight = FastLanczos(base);
             Upsampledcw += vec4(samplecolor * weight, weight);
-            float boxweight = exp(baseoffset_dot * curvebias);
+            float boxweight = axisWeight.x * axisWeight.w;
             rectboxmin = min(rectboxmin, samplecolor);
             rectboxmax = max(rectboxmax, samplecolor);
             vec3 wsample = samplecolor * boxweight;
@@ -250,7 +254,7 @@ void main()
             float base = clamp(baseoffset_dot * kernelbias2, 0.0f, 1.0f);
             float weight = FastLanczos(base);
             Upsampledcw += vec4(samplecolor * weight, weight);
-            float boxweight = exp(baseoffset_dot * curvebias);
+            float boxweight = axisWeight.z * axisWeight.w;
             rectboxmin = min(rectboxmin, samplecolor);
             rectboxmax = max(rectboxmax, samplecolor);
             vec3 wsample = samplecolor * boxweight;

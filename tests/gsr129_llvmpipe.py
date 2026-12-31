@@ -90,7 +90,9 @@ def program(name, reference=None):
 os.chdir(Path(__file__).resolve().parents[1])
 programs = list(map(program, ['convert', 'upscale']))
 # Optional R155 baseline, supplied as a local path to sgsr2_upscale.comp.
-reference = os.environ.get('GOW156_REFERENCE')
+# R237 factors the normalized Gaussian. Compare both FP16 targets to R236.
+gaussian_reference = os.environ.get('GOW236_REFERENCE')
+reference = gaussian_reference or os.environ.get('GOW156_REFERENCE')
 original = program('upscale', Path(reference)) if reference else None
 for w, h, ow, oh in [(854,480,1280,720), (754,424,1280,720), (640,360,1280,720),
                      (960,540,1280,720), (960,540,1920,1080), (1280,720,1920,1080)]:
@@ -224,7 +226,11 @@ for w, h, ow, oh in [(854,480,1280,720), (754,424,1280,720), (640,360,1280,720),
                 output = run(0, .25, -.13, (1, 1), int(case == 'reset'))
                 results.append((output, read(6)))
             for before, after in zip(*results):
-                assert np.array_equal(before, after), (w, case, np.max(abs(before-after)))
+                if gaussian_reference:
+                    error = np.abs(before-after)
+                    assert error.max() <= 2**-11 and error.mean() < 1e-6, (w,case,error.max(),error.mean())
+                else:
+                    assert np.array_equal(before, after), (w, case, np.max(abs(before-after)))
     print(w, h, ow, oh, 'OK', flush=True)
     glDeleteTextures(8, t)
     glDeleteBuffers(1, c.byref(cb))
