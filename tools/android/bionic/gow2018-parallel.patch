@@ -656,8 +656,10 @@ diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/
          const bool sample = Gow3Stats::enabled && ((++sample_count & 255u) == 0);
          const auto start = sample ? std::chrono::steady_clock::now()
                                    : std::chrono::steady_clock::time_point{};
-         item.run(item);
-         Gow3Stats::inline_copy_calls.fetch_add(1, std::memory_order_relaxed);
+-        item.run(item);
+-        Gow3Stats::inline_copy_calls.fetch_add(1, std::memory_order_relaxed);
++        if (item.run == &RunGuestCopy) RunGuestCopy(item);
++        else item.run(item);
          if (sample) {
              const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                  std::chrono::steady_clock::now() - start).count();
@@ -668,7 +670,20 @@ diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/
              Gow3Stats::inline_copy_samples.fetch_add(1, std::memory_order_relaxed);
          }
 +        if (item.size > 256) GowGraphicsLog::extendedCopies.fetch_add(1, std::memory_order_relaxed);
-         GowGraphicsLog::inlineCopies.fetch_add(1, std::memory_order_relaxed);
+-        GowGraphicsLog::inlineCopies.fetch_add(1, std::memory_order_relaxed);
++        // Publish telemetry in blocks. The copy and its flush above are
++        // synchronous. At most 63 counts per producer cross a report boundary.
++        struct CopyStats239 {
++            u32 pending{};
++            void publish() {
++                Gow3Stats::inline_copy_calls.fetch_add(pending, std::memory_order_relaxed);
++                GowGraphicsLog::inlineCopies.fetch_add(pending, std::memory_order_relaxed);
++                pending=0;
++            }
++            ~CopyStats239() { if (pending) publish(); }
++        };
++        static thread_local CopyStats239 counts;
++        if (++counts.pending==64) counts.publish();
 +        return;
 +    }
 +    // A large staging memcpy on the Vulkan recorder stalls every command
