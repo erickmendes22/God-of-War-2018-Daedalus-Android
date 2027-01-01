@@ -6,7 +6,12 @@
 #include "shader_recompiler/tlou2_table_limits.h"
 #include "shader_recompiler/ir/passes/tlou2_phi.h"
 #include "shader_recompiler/ir/passes/tlou2_split.h"
+#include "shader_recompiler/ir/passes/tlou2_buffer_phi.h"
+#include "shader_recompiler/ir/passes/tlou2_scalar_table.h"
+#include "shader_recompiler/ir/passes/tlou2_raw_srt.h"
 #include "shader_recompiler/ir/passes/tlou2_hdr.h"
+#include "shader_recompiler/ir/passes/tlou2_srt_offset.h"
+#include "shader_recompiler/ir/passes/tlou2_srt_range.h"
 #include <array>
 #include <cstdio>
 #include "srt_fixture.inc"
@@ -20,6 +25,23 @@ __thread sigjmp_buf* runtime_fault_recover = nullptr;
 static void Recover(int sig) {
     if (runtime_fault_recover) siglongjmp(*runtime_fault_recover,1);
     _exit(128+sig);
+}
+// Host fixture doesn't link the Android guest memory reader.
+void Shader::Info::RefreshGowTable(const Shader::ImageResource&) { std::abort(); }
+static void TestFreshSnapshot(bool active) {
+    Shader::Info info{};
+    std::array<u32, 2> root{7, 9};
+    info.user_data = root;
+    info.srt_info.flattened_bufsize_dw = 32;
+    info.flattened_ud_buf.assign(32, 0xdeadbeefu);
+    info.RefreshFlatBuf();
+    assert(info.flattened_ud_buf[0] == 7 && info.flattened_ud_buf[1] == 9);
+    if (active) {
+        for (size_t i=2; i<info.flattened_ud_buf.size(); ++i)
+            assert(info.flattened_ud_buf[i] == 0);
+    } else {
+        assert(info.flattened_ud_buf[31] == 0xdeadbeefu);
+    }
 }
 static void TestVertex() {
     using namespace Shader;
@@ -116,6 +138,14 @@ static void TestFogTable(bool active) {
     for (u32 i=1;i<=7;i++) slot(i,true);
     assert(resource.GetSharp(snapshot).Address() == (active ? 8192u : 4096u));
     assert(resource.GetTableSharp(snapshot, 7).Address() == 32768);
+    // A structurally plausible but unmapped volume must not win the type
+    // vote or shift the indices of the remaining entries.
+    g_tlou2_table_image_valid=[](const AmdGpu::Image& image,bool) {
+        return image.GetType()!=AmdGpu::ImageType::Color3D;
+    };
+    assert(resource.GetSharp(snapshot).Address()==4096u);
+    assert(bool(resource.GetTableSharp(snapshot,7))==!active);
+    g_tlou2_table_image_valid=nullptr;
     assert(!resource.GetTableSharp(snapshot, 8));
     resource.is_written = true;
     assert(resource.NumBindings(snapshot) == 17);
@@ -317,6 +347,29 @@ int main(int argc, char**) {
     }
     puts("Signed UV lowering, mip, invalid descriptor, gather and constant paths OK");
     TestFogTable(active);
+    TestFreshSnapshot(active);
+    static_assert(Tlou2::ContiguousTableBytes(0x4000000,0x2000000,32)==1024);
+    static_assert(Tlou2::ContiguousTableBytes(0x2000041,0x2000000,32)==64);
+    static_assert(Tlou2::ContiguousTableBytes(0x2000000,0x2000001,32)==0);
+    static_assert(Tlou2::ContiguousTableBytes(0x4000000,0x2000000,16)==512);
+    static_assert(Tlou2::TableReadFits(64,32,32));
+    static_assert(!Tlou2::TableReadFits(64,33,32));
+    static_assert(!Tlou2::TableReadFits(64,64,1));
+    {
+        Common::ObjectPool<Inst> slab(32);
+        Block block(slab);
+        IREmitter ir(block);
+        const auto lane=ir.GetUserData(static_cast<ScalarReg>(0));
+        const U32 first{ir.IMul(lane,ir.Imm32(2u))};
+        const U32 second{ir.IMul(first,ir.Imm32(4u))};
+        const U32 addr{ir.IAdd(second,ir.Imm32(0x800004u))};
+        Value extracted;
+        u32 offset{}, stride{};
+        assert(Tlou2::SplitNestedSrtOffset(addr,extracted,offset,stride));
+        assert(extracted==lane && offset==0x2000010u && stride==32);
+        const U32 bad{ir.BitwiseOr(second,ir.Imm32(8u))};
+        assert(!Tlou2::SplitNestedSrtOffset(bad,extracted,offset,stride));
+    }
     for (unsigned mode=0;mode<6;++mode) {
         Common::ObjectPool<Inst> pool(64);
         Info info{};
@@ -426,6 +479,405 @@ int main(int argc, char**) {
         }
         assert(!Tlou2::SplitOffsetReads(program,[](const Inst*){return true;}));
     }
+    // Descriptor PHIs must preserve four correlated words across edges,
+    // including cases where component PHIs enumerate predecessors differently.
+    for (unsigned mode=0; mode<5; ++mode) {
+        Common::ObjectPool<Inst> pool(64);
+        Info info{};
+        Program program(info);
+        Block entry(pool), left(pool), right(pool), join(pool);
+        program.blocks={&entry,&left,&right,&join};
+        program.post_order_blocks={&join,&left,&right,&entry};
+        auto& a=*join.PrependNewInst(join.begin(),Opcode::Phi);
+        a.SetFlags(Type::U32);
+        a.AddPhiOperand(&left,Value{0x1000u});
+        a.AddPhiOperand(&right,Value{0x2000u});
+        auto& b=*join.PrependNewInst(join.begin(),Opcode::Phi);
+        b.SetFlags(Type::U32);
+        b.AddPhiOperand(&right,Value{20u});
+        b.AddPhiOperand(mode==1 ? &right : &left,Value{10u});
+        Value last{3u};
+        if (mode==2) last=Value{&*right.PrependNewInst(right.end(),Opcode::UndefU32)};
+        auto& handle=*join.PrependNewInst(join.end(),Opcode::CompositeConstructU32x4,
+            {Value{&a},Value{&b},Value{64u},last});
+        auto& load=*join.PrependNewInst(join.end(),mode==3 ? Opcode::LoadBufferU32x2 : Opcode::LoadBufferU32,
+            {Value{&handle},Value{0u}});
+        if (mode==4) program.post_order_blocks.clear();
+        auto& use=*join.PrependNewInst(join.end(),mode==3 ? Opcode::CompositeExtractU32x2 : Opcode::IAdd32,
+            {Value{&load},Value{0u}});
+        const auto count=Tlou2::SplitBufferSharpPhis(program);
+        if (!active || mode==1 || mode==2 || mode==4) {
+            assert(count==0 && use.Arg(0).Inst()==&load);
+            continue;
+        }
+        assert(count==1 && use.Arg(0).Inst()!=&load);
+        unsigned seen=0;
+        for (auto& inst:join) {
+            if (inst.GetOpcode() != (mode==3?Opcode::LoadBufferU32x2:Opcode::LoadBufferU32)) continue;
+            auto* sharp=inst.Arg(0).Inst();
+            assert(sharp->Arg(0).U32()==(seen?0x2000u:0x1000u));
+            assert(sharp->Arg(1).U32()==(seen?20u:10u));
+            assert(sharp->Arg(2).U32()==64u && sharp->Arg(3).U32()==3u);
+            ++seen;
+        }
+        assert(seen==2 && Tlou2::SplitBufferSharpPhis(program)==0);
+    }
+    // Correlated selects of descriptor words must never mix two V#s.
+    for (bool mismatched:{false,true}) {
+        Common::ObjectPool<Inst> pool(64);
+        Block entry(pool);
+        Info info{};
+        Program program(info);
+        program.blocks={&entry};
+        program.post_order_blocks={&entry};
+        IREmitter ir(entry);
+        auto a=ir.GetUserData(ScalarReg::S0), b=ir.GetUserData(ScalarReg::S1);
+        auto cond=ir.IEqual(a,ir.Imm32(1));
+        auto other=ir.IEqual(b,ir.Imm32(2));
+        auto low=ir.Select(cond,ir.Imm32(0x1000),ir.Imm32(0x2000));
+        auto high=ir.Select(mismatched?other:cond,ir.Imm32(10),ir.Imm32(20));
+        auto sharp=ir.CompositeConstruct(low,high,ir.Imm32(64),ir.Imm32(3));
+        auto& load=*entry.PrependNewInst(entry.end(),Opcode::LoadBufferU32,{sharp,Value{0u}});
+        auto result=ir.IAdd(U32{&load},ir.Imm32(1));
+        const auto count=Tlou2::SplitBufferSharpPhis(program);
+        assert(count==(active && !mismatched ? 1u:0u));
+        if (active && !mismatched) {
+            unsigned seen=0;
+            for (auto& inst:entry) if (inst.GetOpcode()==Opcode::LoadBufferU32) {
+                auto* h=inst.Arg(0).Inst();
+                assert(h->Arg(0).U32()==(seen?0x2000u:0x1000u));
+                assert(h->Arg(1).U32()==(seen?20u:10u));
+                ++seen;
+            }
+            assert(seen==2 && result.Inst()->Arg(0).Inst()->GetOpcode()==Opcode::SelectU32);
+        }
+    }
+    // Rebuild uniform branch-local SRT reads without mixing descriptor words.
+    for (unsigned mode=0;mode<3;++mode) {
+        Common::ObjectPool<Inst> pool(128);
+        Info info{};
+        Program program(info);
+        Block entry(pool),left(pool),right(pool),join(pool);
+        program.blocks={&entry,&left,&right,&join};
+        program.post_order_blocks={&join,&left,&right,&entry};
+        IREmitter le(left),ri(right),ir(join);
+        auto a=le.GetUserData(ScalarReg::S0), b=le.GetUserData(ScalarReg::S1);
+        auto c=ri.GetUserData(ScalarReg::S2), d=ri.GetUserData(ScalarReg::S3);
+        auto lp=le.CompositeConstruct(a,b), rp=ri.CompositeConstruct(c,d);
+        auto lword=le.ReadConst(lp,le.Imm32(4));
+        auto rword=ri.ReadConst(rp,mode==1?ri.GetAttributeU32(Attribute::LocalInvocationIndex,0):ri.Imm32(8));
+        auto& phi=*join.PrependNewInst(join.begin(),Opcode::Phi);
+        phi.SetFlags(Type::U32);phi.AddPhiOperand(&left,lword);phi.AddPhiOperand(&right,rword);
+        auto h=ir.CompositeConstruct(U32{&phi},ir.Imm32(0),ir.Imm32(64),ir.Imm32(0));
+        auto& load=*join.PrependNewInst(join.end(),Opcode::LoadBufferU32,{h,Value{0u}});
+        auto use=ir.IAdd(U32{&load},ir.Imm32(1));
+#ifdef TLOU2_BASELINE_R55
+        assert(BaselineR55::SplitBufferSharpPhis(program)==0);
+        assert(BaselineR55::SharpLocationFromSource(&phi)==u16(Type::U32));
+        if (active && mode==0)
+            std::puts("R55 vs R56: branch-local V# 0 -> 1; PHI false slot 512 -> rejected");
+#endif
+        const auto count=Tlou2::SplitBufferSharpPhis(program,mode==2?0:2);
+        assert(count==(active && mode==0?1u:0u));
+        if (active && mode==0) {
+            unsigned seen=0;
+            for (auto& inst:join) if (inst.GetOpcode()==Opcode::LoadBufferU32) {
+                auto* word=inst.Arg(0).Inst()->Arg(0).Inst();
+                assert(word->GetOpcode()==Opcode::ReadConst && word->GetParent()==&join);
+                auto* pair=word->Arg(0).Inst();
+                assert(pair->GetParent()==&join && word->Arg(1).U32()==(seen?8u:4u));
+                assert(pair->Arg(0).Inst()->Arg(0).ScalarReg()==(seen?ScalarReg::S2:ScalarReg::S0));
+                ++seen;
+            }
+            assert(seen==2 && use.Inst()->Arg(0).Inst()->GetOpcode()==Opcode::SelectU32);
+        }
+        assert(SharpFixture::SharpLocationFromSource(&phi)==UNKNOWN_LOCATION);
+        auto* read=lword.Inst();read->SetFlags(u16(42));
+        assert(SharpFixture::SharpLocationFromSource(read)==42);
+        assert(SharpFixture::SharpLocationFromSource(a.Inst())==0);
+        SharpFetch<AmdGpu::Buffer> fetch{};
+        fetch.load_mask=1;fetch.offsets[0]=512;
+        std::array<u32,16> flat{};
+        AmdGpu::Buffer out{};
+        assert(!fetch.Fetch(flat,&out));
+        fetch.offsets[0]=0;flat[0]=0x12345678;
+        assert(fetch.Fetch(flat,&out) && out.base_address==0x12345678);
+    }
+    // Correlated 12-word T#/S# selects and PHIs, including R128 and
+    // sampler-only choices. Reject inconsistent edges and shared-budget overflow.
+    for (unsigned mode=0;mode<8;++mode) {
+        Common::ObjectPool<Inst> pool(256);
+        Info info{};
+        Program program(info);
+        Block entry(pool),left(pool),right(pool),join(pool);
+        program.blocks={&entry,&left,&right,&join};
+        program.post_order_blocks={&join,&left,&right,&entry};
+        IREmitter ei(entry),ir(join);
+        auto ud=ei.GetUserData(ScalarReg::S0);
+        auto cond=ei.IEqual(ud,ei.Imm32(1));
+        auto other=ei.IEqual(ud,ei.Imm32(2));
+        const bool phi_mode=mode==1 || mode==2;
+        const auto word=[&](unsigned n) -> Value {
+            if (mode==3 && n<8) return Value{100u+n};
+            if (!phi_mode) return ir.Select(mode==4 && n==9?other:cond,
+                                             ir.Imm32(100+n),ir.Imm32(200+n));
+            auto& p=*join.PrependNewInst(join.begin(),Opcode::Phi);
+            p.SetFlags(Type::U32);
+            if (n%2==0) {
+                p.AddPhiOperand(&left,Value{100+n});p.AddPhiOperand(&right,Value{200+n});
+            } else {
+                p.AddPhiOperand(&right,Value{200+n});
+                p.AddPhiOperand(mode==2 && n==9?&right:&left,Value{100+n});
+            }
+            return Value{&p};
+        };
+        const auto v4=[&](unsigned n) {
+            std::array<Value,4> values;
+            for (unsigned i=0;i<4;++i) values[i]=word(n+i);
+            return ir.CompositeConstruct(std::span<const Value>{values});
+        };
+        const auto lo=v4(0);
+        const auto hi=mode==5?Value{}:v4(4);
+        const auto sa=v4(8);
+        const auto h=ir.ImageHandle(lo,hi);
+        const auto coord=ir.CompositeConstruct(ir.Imm32(0.f),ir.Imm32(0.f),
+                                               ir.Imm32(0.f),ir.Imm32(0.f));
+        auto sample=ir.ImageSampleRaw(h,sa,coord,coord,coord,ir.Imm32(0.f),{});
+        auto use=ir.CompositeExtract(sample,0);
+        if (mode==7) {
+            auto second=ir.ImageSampleRaw(h,sa,coord,coord,coord,ir.Imm32(0.f),{});
+            (void)ir.CompositeExtract(second,0);
+        }
+        const auto count=Tlou2::SplitImageSharpPhis(program,mode==6?0:1);
+        const bool valid=active && (mode==0 || mode==1 || mode==3 || mode==5);
+        assert(count==(valid?1u:0u));
+        if (valid) {
+            unsigned seen=0;
+            for (auto& inst:join) if (inst.GetOpcode()==Opcode::ImageSampleRaw) {
+                const auto* handle=inst.Arg(0).Inst();
+                const auto assert_part=[&](Value part,unsigned n) {
+                    for (unsigned i=0;i<4;++i)
+                        assert(part.Inst()->Arg(i).U32()==
+                               (mode==3 && n<8?100u:seen?200u:100u)+n+i);
+                };
+                assert_part(handle->Arg(0),0);
+                if (mode!=5) assert_part(handle->Arg(1),4);
+                else assert(!handle->Arg(1).TryInst());
+                assert_part(inst.Arg(1),8);
+                ++seen;
+            }
+            assert(seen==2 && use.Inst()->Arg(0).Inst()!=sample.Inst());
+        }
+    }
+    // Actual 16-byte V# table pattern in the Bachata flattening path.
+    for (unsigned mode=0;mode<4;++mode) {
+        Common::ObjectPool<Inst> pool(256);
+        Block entry(pool);
+        Info info{};
+        Program program(info);
+        program.blocks={&entry};
+        program.post_order_blocks={&entry};
+        IREmitter ir(entry);
+        auto lo=ir.GetUserData(ScalarReg::S0),hi=ir.GetUserData(ScalarReg::S1);
+        auto table=ir.CompositeConstruct(lo,hi);
+        auto wrong=ir.CompositeConstruct(hi,lo);
+        auto selector=ir.GetUserData(ScalarReg::S2);
+        if(mode!=1) selector=ir.IMin(selector,ir.Imm32(3),false);
+        auto offset=ir.IMul(selector,ir.Imm32(4));
+        std::array<Value,4> words;
+        for (u32 i=0;i<4;++i)
+            words[i]=ir.ReadConst(mode==2 && i==3?wrong:table,ir.IAdd(offset,ir.Imm32(8+i)));
+        auto& handle=*entry.PrependNewInst(entry.end(),Opcode::CompositeConstructU32x4,
+                                              {words[0],words[1],words[2],words[3]});
+        auto& load=*entry.PrependNewInst(entry.end(),Opcode::LoadBufferU32,{Value{&handle},Value{0u}});
+        auto use=ir.IAdd(U32{&load},ir.Imm32(1));
+        const auto count=Tlou2::SplitBoundedBufferTableReads(program,mode==3?2:3);
+        assert(count==(active && mode==0 ?1u:0u));
+        if(active && mode==0) {
+            unsigned seen=0;
+            for(auto& inst:entry) if(inst.GetOpcode()==Opcode::LoadBufferU32) {
+                auto* h=inst.Arg(0).Inst();
+                for(unsigned w=0;w<4;++w) {
+                    auto* read=h->Arg(w).Inst();
+                    assert(read->GetOpcode()==Opcode::ReadConst);
+                    assert(read->Arg(1).U32()==8+seen*4+w);
+                }
+                ++seen;
+            }
+            assert(seen==4 && use.Inst()->Arg(0).Inst()->GetOpcode()==Opcode::SelectU32);
+        }
+    }
+    // Recovered scalar range semantics: prove bounds without evaluating a
+    // lane, and refuse wraparound, unbounded cycles and oversized spans.
+    {
+        Common::ObjectPool<Inst> pool(64);
+        Block entry(pool), left(pool), right(pool);
+        IREmitter ir(entry);
+        auto v=ir.GetUserData(static_cast<ScalarReg>(0));
+        auto mask=ir.BitwiseAnd(v,ir.Imm32(31));
+        auto off=ir.IAdd(ir.IMul(mask,ir.Imm32(4)),ir.Imm32(20));
+        auto r=Tlou2::BoundScalarTable(off);
+        assert(r && r->first==20 && r->last==144 && r->stride==4);
+        assert(!Tlou2::BoundScalarTable(v));
+        auto min=ir.UMin(v,ir.Imm32(7));
+        r=Tlou2::BoundScalarTable(ir.IAdd(min,ir.Imm32(800)));
+        assert(r && r->first==800 && r->last==807);
+        auto& phi=*entry.PrependNewInst(entry.begin(),Opcode::Phi);
+        phi.SetFlags(Type::U32);
+        phi.AddPhiOperand(&left,Value{4u});
+        phi.AddPhiOperand(&right,Value{12u});
+        r=Tlou2::BoundScalarTable(Value{&phi});
+        assert(r && r->first==4 && r->last==12);
+        phi.SetArg(1,Value{&phi});
+        r=Tlou2::BoundScalarTable(Value{&phi});
+        assert(r && r->first==4 && r->last==4);
+        phi.SetArg(1,ir.IAdd(U32{&phi},ir.Imm32(1)));
+        assert(!Tlou2::BoundScalarTable(Value{&phi}));
+        auto capped=ir.BitwiseAnd(U32{&phi},ir.Imm32(7));
+        r=Tlou2::BoundScalarTable(capped);
+        assert(r && r->first==0 && r->last==7);
+        assert(!Tlou2::BoundScalarTable(ir.IAdd(mask,ir.Imm32(0xfffffff0))));
+        r=Tlou2::BoundScalarTable(ir.IMul(mask,ir.Imm32(256)));
+        assert(r && r->first==0 && r->last==7936 && r->stride==256);
+        assert(!Tlou2::BoundScalarTable(ir.BitwiseAnd(v,ir.Imm32(511))));
+        assert(!Tlou2::BoundScalarTable(ir.IMul(mask,ir.Imm32(0x80000000))));
+        r=Tlou2::BoundScalarTable(ir.LaneId());
+        assert(r && r->last==63);
+        r=Tlou2::BoundScalarTable(ir.BallotFindLsb(ir.Ballot(ir.Imm1(true))));
+        assert(r && r->first==0 && r->last==63);
+        assert(!Tlou2::BoundScalarTable(ir.BallotFindLsb(ir.Ballot(ir.Imm1(false)))));
+        r=Tlou2::BoundScalarTable(ir.BallotFindLsb(ir.Imm64(u64{1}<<48)));
+        assert(r && r->first==48 && r->last==48);
+        auto lid=ir.GetAttributeU32(Attribute::LocalInvocationIndex,0);
+        assert(!Tlou2::BoundScalarTable(lid));
+        r=Tlou2::BoundScalarTable(lid,1024);
+        assert(r && r->first==0 && r->last==1023);
+    }
+    {
+        Common::ObjectPool<Inst> pool(64);
+        Block entry(pool);
+        IREmitter ir(entry);
+        Info info{};
+        std::array<u32,4> data{0x12340000,0x12,0,0};
+        info.user_data=data;
+        info.flattened_ud_buf.assign(data.begin(),data.end());
+        auto low=ir.GetUserData(ScalarReg::S0);
+        auto high=ir.GetUserData(ScalarReg::S1);
+        auto pointer=ir.CompositeConstruct(low,high);
+        {
+            static_assert(Tlou2::SampledTableCount(0x306c42603ba4ae00ULL,true,false,false,0,0,32)==64);
+            static_assert(Tlou2::SampledTableCount(0x306c42603ba4ae00ULL,false,false,false,0,0,32)==32);
+            static_assert(Tlou2::SampledTableCount(0x306c42603ba4ae00ULL,true,false,false,0,32,32)==32);
+            static_assert(Tlou2::TableBudgetUnits(64)==3 && Tlou2::TableBudgetUnits(32)==1);
+            // The old matcher rejects two valid words at unrelated flat slots.
+            // Verify all 8 descriptor reads have the same pointer and index.
+            auto high2=ir.GetUserData(ScalarReg::S3);
+            auto scattered=ir.CompositeConstruct(low,high2);
+            auto varying=ir.GetUserData(ScalarReg::S2);
+            auto base_offset=ir.IMul(varying,ir.Imm32(8));
+            Optimization::SharpReference sharp{};
+            sharp.num_dwords=8;
+            for (u32 i=0;i<8;++i)
+                sharp.dwords[i]=ir.ReadConst(scattered,ir.IAdd(base_offset,ir.Imm32(i)));
+            Optimization::SrtGvnTable values;
+            const auto match=TableFixture::MatchSharpTable(sharp,values);
+            assert(bool(match.layout.count)==active);
+            if (active) {
+                assert(match.layout.PointerWord(0)==0 && match.layout.PointerWord(1)==3);
+                assert(match.layout.PointerFits(4) && !match.layout.PointerFits(3));
+                sharp.dwords[7]=ir.ReadConst(pointer,ir.IAdd(base_offset,ir.Imm32(7)));
+                Optimization::SrtGvnTable mismatched;
+                assert(!TableFixture::MatchSharpTable(sharp,mismatched).layout.count);
+            }
+            auto count=ir.GetUserData(ScalarReg::S7);
+            auto control=ir.GetUserData(ScalarReg::S9);
+            auto buffer=ir.CompositeConstruct(low,high2,count,control);
+            for (u32 i=0;i<8;++i)
+                sharp.dwords[i]=ir.ReadConstBuffer(buffer,ir.IAdd(base_offset,ir.Imm32(i)),{});
+            Optimization::SrtGvnTable buffer_values;
+            const auto vm=TableFixture::MatchSharpTable(sharp,buffer_values);
+            assert(bool(vm.layout.count)==active);
+            if (active) {
+                assert(vm.layout.buffer && vm.layout.PointerWord(0)==0 &&
+                    vm.layout.PointerWord(1)==3 && vm.layout.PointerWord(2)==7 &&
+                    vm.layout.PointerWord(3)==9 && vm.layout.PointerFits(10) &&
+                    !vm.layout.PointerFits(9));
+                std::array<u32,16> snapshot{};
+                snapshot[0]=0x12340000; snapshot[3]=0x01940012;
+                snapshot[7]=32;
+                const u64 raw=u64(snapshot[vm.layout.PointerWord(0)]) |
+                    (u64(snapshot[vm.layout.PointerWord(1)])<<32);
+                assert((raw&0xffffffffffull)==0x1212340000ull &&
+                    ((raw>>48)&0x3fff)==404 &&
+                    snapshot[vm.layout.PointerWord(2)]==32);
+            }
+        }
+        auto cond=ir.IEqual(low,ir.Imm32(0));
+        auto alternate=ir.GetUserData(ScalarReg::S0);
+        auto& selected=*entry.PrependNewInst(entry.end(),Opcode::SelectU32,{cond,low,alternate});
+        assert(Tlou2::StableScalarWord(Value{&selected},info)==0);
+        auto& notstable=*entry.PrependNewInst(entry.end(),Opcode::SelectU32,{cond,low,high});
+        assert(!Tlou2::StableScalarWord(Value{&notstable},info));
+        auto index=ir.BitwiseAnd(ir.GetUserData(ScalarReg::S2),ir.Imm32(1023));
+        {
+            auto varying=ir.BitwiseAnd(ir.GetAttributeU32(Attribute::LocalInvocationIndex,0),ir.Imm32(3));
+            auto sparse=ir.IAdd(ir.IMul(varying,ir.Imm32(4)),ir.Imm32(2));
+            auto target=ir.ReadConst(pointer,sparse);
+            ArmFixture::PassInfo pass;
+            ArmFixture::SrtProgress progress;
+            ArmFixture::SrtProgram words{Arm64Srt::SrtMagic};
+            const bool resolved=ArmFixture::VisitComputedPointer(target.Inst(),pass,words,progress);
+            assert(resolved==active);
+            if (active) {
+                assert(pass.scalar_tables.size()==1 && pass.dst_off_dw==20);
+                const auto& table=pass.scalar_tables.front();
+                assert(table.first==2 && table.stride==4 && table.count==4 && table.slot==16);
+                assert(target.Inst()->Flags<u16>()==16 && progress.indexed==1);
+                assert(std::ranges::count(words,u32(Arm64Srt::OpPushComputed))>=1);
+                auto descriptor=ir.ReadConst(pointer,sparse);
+                pass.non_scalar_reads.insert(descriptor.Inst());
+                const auto previous=words;
+                assert(!ArmFixture::VisitComputedPointer(descriptor.Inst(),pass,words,progress));
+                assert(words==previous && pass.dst_off_dw==20);
+            }
+        }
+        auto read=ir.ReadConst(pointer,index);
+        auto desc=Tlou2::RawSrtDescriptor(*read.Inst(),info);
+        assert(desc && desc->GetSharp(info).base_address==0x1212340000ull);
+        assert(desc->GetSharp(info).GetSize()==4096);
+        info.flattened_ud_buf[1]=0x112;
+        assert(!desc->GetSharp(info).GetSize()); // never truncate a 48-bit address
+        info.flattened_ud_buf[1]=0x12;
+        info.flattened_ud_buf[0]=3;
+        assert(!desc->GetSharp(info).GetSize()); // unaligned scalar pointer
+        info.flattened_ud_buf.resize(1);
+        assert(!desc->GetSharp(info).GetSize()); // incomplete draw snapshot
+        auto unbounded=ir.ReadConst(pointer,low);
+        assert(!Tlou2::RawSrtDescriptor(*unbounded.Inst(),info));
+        auto computed=ir.ReadConst(ir.CompositeConstruct(ir.IAdd(low,index),high),index);
+        assert(!Tlou2::RawSrtDescriptor(*computed.Inst(),info));
+        info.flattened_ud_buf.assign(data.begin(), data.end());
+        auto masked2=ir.BitwiseAnd(ir.GetUserData(ScalarReg::S2),ir.Imm32(2047));
+        auto read2=ir.ReadConst(ir.CompositeConstruct(ir.ReadFirstLane(low), high),masked2);
+        auto pending_use=ir.IAdd(unbounded,ir.Imm32(1));
+        (void)pending_use;
+        auto use1=ir.IAdd(read,ir.Imm32(1));
+        auto use2=ir.IAdd(read2,ir.Imm32(2));
+        IR::Program program{info};
+        program.post_order_blocks.push_back(&entry);
+        assert(Tlou2::CountLiveRawSrtReads(program)==3);
+        assert(Tlou2::LowerRawSrtReads(program)==(active?2u:0u));
+        assert(Tlou2::CountLiveRawSrtReads(program)==(active?1u:3u));
+        if (active) {
+            assert(info.buffers.size()==1);
+            assert(info.buffers[0].GetSharp(info).GetSize()==8192);
+            for(auto use:{use1,use2}) {
+                auto* load=use.Inst()->Arg(0).Inst();
+                assert(load->GetOpcode()==Opcode::ReadConstBuffer);
+                assert(load->Arg(0).U32()==0);
+            }
+        }
+    }
     assert(Tlou2::Enabled() == active);
     if (active) {TestArmOffsets();TestVertex();}
     std::array<uint32_t,17> words{};
@@ -504,12 +956,32 @@ int main(int argc, char**) {
         Shader::Tlou2::SrtScope scope(&seen,[](void *ptr,uint64_t addr,uint64_t size) {
             assert(addr==0xfffffff0 && size==8);
             ++*static_cast<unsigned*>(ptr);
+            return false;
         });
-        Shader::Tlou2::SrtScope::Before(0xfffffff0,8);
+        assert(Shader::Tlou2::SrtScope::Before(0xfffffff0,8)==!active);
         Shader::Tlou2::SrtScope::Before((1ull<<40)-2,8);
         Shader::Tlou2::SrtScope::Before(0,100);
     }
     Shader::Tlou2::SrtScope::Before(0xfffffff0,8);
     assert(seen==unsigned(active));
+    unsigned snapshots=0;
+    u32 data=0;
+    {
+        Shader::Tlou2::SrtScope scope(&snapshots,[](void*,uint64_t,uint64_t){return false;},
+            [](void* context,uint64_t addr,void* dst,uint64_t size){
+                assert(addr==0x1000 && size==sizeof(u32));
+                ++*static_cast<unsigned*>(context);
+                *static_cast<u32*>(dst)=0x12345678;
+                return true;
+            });
+        assert(Shader::Tlou2::SrtScope::TrySnapshot(0x1000,&data,sizeof data)==active);
+        assert(!Shader::Tlou2::SrtScope::TrySnapshot((1ull<<40)-1,&data,sizeof data));
+        assert(!Shader::Tlou2::SrtScope::TrySnapshot(0x1000,nullptr,sizeof data));
+        { Shader::Tlou2::SrtScope inner(&snapshots,[](void*,uint64_t,uint64_t){return false;});
+          assert(!Shader::Tlou2::SrtScope::TrySnapshot(0x1000,&data,sizeof data)); }
+        assert(Shader::Tlou2::SrtScope::TrySnapshot(0x1000,&data,sizeof data)==active);
+    }
+    assert(snapshots==2*unsigned(active));
+    assert(data==(active?0x12345678u:0u));
     std::puts(active ? "TLOU2 GPU IR OK" : "Original GPU IR OK");
 }

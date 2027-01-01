@@ -10,8 +10,10 @@ source=r'''
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <cstdio>
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <bit>
 using u64=uint64_t;
@@ -39,10 +41,12 @@ struct Image {
     enum : u32 {height=63,depth=0};
 };
 }
+using TableImageValidator=bool(*)(const AmdGpu::Image&,bool);
+std::atomic<TableImageValidator> g_tlou2_table_image_valid{nullptr};
 struct Resource {
     struct {size_t flat=0,count=32;} table;
     bool is_depth{},is_written{},is_array{},is_cube_table{};
-    bool Fetch(const u32* src,AmdGpu::Image* out)const{std::memcpy(out,src,sizeof(*out));return true;}
+    bool Fetch(std::span<const u32> src,AmdGpu::Image* out)const{std::memcpy(out,src.data(),sizeof(*out));return true;}
     AmdGpu::Image FinishSharp(AmdGpu::Image image)const{return image;}
 '''+func+r'''
 };

@@ -60,7 +60,18 @@ int main(int argc, char **argv) {
     assert(map_flexible(&b,n+PAGE,3,0)==NO_MEMORY);
     assert(!map_flexible(&b,n,3,0));
     assert(!available_flex(&n) && n==0);
+    uint32_t srt_word = 0x12345678u;
+    assert(runtime_memory_write_backing((uintptr_t)a + PAGE, &srt_word, sizeof(srt_word)));
+    assert(*(const uint32_t*)((uintptr_t)a + PAGE) == srt_word);
+    uint32_t snapshot=0;
+    assert(runtime_memory_snapshot_srt((uintptr_t)a+PAGE,&snapshot,sizeof snapshot));
+    assert(snapshot==srt_word);
+    assert(!runtime_memory_snapshot_srt(UINTPTR_MAX-1,&snapshot,sizeof snapshot));
+    assert(snapshot==srt_word);
     assert(!release_flexible(a,PAGE));
+    assert(!runtime_memory_snapshot_srt((uintptr_t)a,&snapshot,sizeof snapshot));
+    assert(snapshot==srt_word);
+    assert(!runtime_memory_write_backing((uintptr_t)a, &srt_word, sizeof(srt_word)));
     assert(!available_flex(&n) && n==PAGE);
     assert(!release_flexible((char*)a+PAGE,PAGE));
     assert(!release_flexible(b,206*ORBIS_MIB-2*PAGE));

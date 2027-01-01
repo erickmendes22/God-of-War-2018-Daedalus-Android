@@ -1239,6 +1239,35 @@ void runtime_memory_snapshot_upload(uintptr_t address, void *dst, uint64_t size)
     read_unlock();
 }
 
+/* Strict, read-only SRT snapshot: unlike an upload, holes cannot be
+ * represented by successful zero-filled bytes. The GPU cache must establish
+ * exact CPU ownership before calling; never fault through the guest alias. */
+int runtime_memory_snapshot_srt(uintptr_t address, void *dst, uint64_t size) {
+    if (!dst || !size || size>UINTPTR_MAX-address) return 0;
+    unsigned char *out=dst;
+    const uintptr_t end=address+size;
+    int ok=1;
+    read_lock();
+    for (uintptr_t at=address; at<end;) {
+        const size_t i=vma_index(at);
+        if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) {
+            ok=0; break;
+        }
+        at=vmas[i].end<end?vmas[i].end:end;
+    }
+    // Failure leaves the destination unchanged, including a hole after a
+    // valid prefix. Both passes share the same stable mapping lock.
+    if (ok) for (uintptr_t at=address; at<end;) {
+        const size_t i=vma_index(at);
+        const uintptr_t limit=vmas[i].end<end?vmas[i].end:end;
+        const size_t n=limit-at;
+        memcpy(out+(at-address),backing_base+vmas[i].phys+(at-vmas[i].start),n);
+        at=limit;
+    }
+    read_unlock();
+    return ok;
+}
+
 /* Writes through the backing view; 0 when part of the range has no backing. */
 int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
     read_lock();

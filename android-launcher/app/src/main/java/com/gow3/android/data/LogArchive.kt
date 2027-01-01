@@ -196,7 +196,7 @@ internal object LogArchive {
             if (line.isNotBlank()) lastLine = line.take(220)
             when {
                 line.startsWith("TLOU2 | ") -> lastStage = line.take(100)
-                line.startsWith("TLOU2 R45 profile=") -> { seen=true; lastStage="profile selected"; header.add(line.take(240)) }
+                line.startsWith("TLOU2 R48 profile=") -> { seen=true; lastStage="profile selected"; header.add(line.take(240)) }
                 line.startsWith("Entering original x86-64") -> lastStage="guest entry"
                 line.startsWith("TLOU2 memory:") || line.startsWith("Imports:") ||
                     line.startsWith("Patches:") -> { seen=true; header.add(line.take(240)) }

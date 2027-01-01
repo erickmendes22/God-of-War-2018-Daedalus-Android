@@ -77,3 +77,10 @@ c++ -std=c++20 -O2 -I"$src/gpu/shadps4" transfer.cpp -o "$temp/transfer"
 python3 htile_slice.py
 python3 htile_copy.py
 python3 capture_poll.py
+python3 srt_computed.py
+python3 texture_inner_copy.py
+python3 srt_capture.py
+
+python3 srt_arithmetic.py
+python3 image_range.py
+python3 table_budget.py

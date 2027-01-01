@@ -87,3 +87,113 @@ The PlayGo dialog uses local installation state. The host tests in tests/tlou2
 simulate the dispatcher and audio. For video, compile video.c with the same
 FFmpeg 7.1 libraries as the APK and run at repository root with tests/data/tiny.h264.
 Android boot, presentation, timing and rendering still need device validation.
+
+## R54 graphics source checkpoint (no APK)
+
+The historical R51 diagnostics contained 82 unique unresolved SRT shader
+identifiers, 120 reports and 2,226 unresolved operations before dead-code
+elimination (858 PHI-dependent, 1,183 flat dependencies and 185 unsupported).
+These are not counts of failed draws or live unresolved shader instructions.
+Use `tests/tlou2/audit_srt_hashes.py` to regenerate the inventory from a local
+log and optional frame trace/reference patch. A trace identifier or matching
+low 32-bit word is not proof of a matching full shader hash.
+
+Bachata v0.2.8 ARM64 disassembly of FlattenExtendedUserdataPass at 0x3877828
+calls MatchSharpTable with four words and 16-byte stride, checks alignment and
+accepts lengths 1 through 24; subsequent calls at 0x3877a50, 0x3877a78,
+0x3877aa0 and 0x3877ac8 materialize four words per entry. The 32-byte image
+table path is distinct. Daedalus now recognizes proven finite V# tables for
+read-only buffer operations, retaining all four correlated descriptor words,
+and rejects unbounded domains or requests beyond descriptor budget. No
+arbitrary address, buffer stores or atomics are substituted. Computed SRT
+pointer paths resolve both actual words rather than assuming adjacent SGPRs.
+Carry folding requires proof of alignment and matching carry expression.
+
+The Linux launcher patch at revision 3f2e5e6bf0 also handles partial GPU
+texture writes. The Android adaptation invalidates overlapping uploaded
+textures for 256-byte to 64-MiB writes while preserving GPU-rendered,
+GPU-dirty and aliased image ownership. This targets stale streaming mips
+without globally discarding render targets. No SYSMEM changes.
+
+Explicit local GPU capture now saves exact-hash metadata-validated GCN for
+all pipeline stages with live unresolved reads or incomplete descriptors,
+within 128 shaders / 16 MiB per capture thread. Shader metadata version is
+54. Tests cover the portable interpreter, bounded buffer descriptor selection,
+partial texture invalidation and the capture path. The reference cache
+and historical captures do not contain the 82 original GCN programs; no
+claim is made that all shader variants or visual defects have been validated.
+
+## R55 comparative synthetic graphics checkpoint
+
+The portable walker now preserves a 32-bit SRT bitfield extraction instead of
+masking its width to zero. It supports signed extraction, arithmetic shifts and
+logical XOR in the TLOU2 path. Other profiles retain the old opcode selection.
+The Linux offset evaluator also recognizes signed arithmetic shifts. A directly
+self-referencing PHI can retain the finite range of its entry values; a computed
+induction edge must still have an independent finite bound.
+
+The bounded scalar snapshot path is shared between adjacent and computed pointer
+walks. A pointer composed from two uniform words can now snapshot a dynamically
+indexed but proven finite data table; descriptor and pointer dependency words
+remain excluded from this fallback. Shader metadata version is 55.
+
+The Linux texture-cache selector chooses the newest valid exact-size overlapping
+image instead of the first registration. The same selection is used here in
+the TLOU2 profile, retaining the original behavior outside it.
+
+Comparative checks (without an Android device):
+
+- `python3 tests/tlou2/srt_arithmetic.py --baseline 3872ff6`: R54 reads
+  synthetic value 10 instead of 40 on width 32; current reads 40. All 6,720
+  legal signed/unsigned field cases match the independent integer model.
+- `python3 tests/tlou2/image_range.py --baseline 3872ff6`: R54 returns the
+  older image ID 1 despite a newer valid exact allocation; current selects ID 2.
+- `python3 tests/tlou2/turnip_prefetch.py CURRENT --reference REFERENCE`:
+  exercises the actual IR3 eligibility functions (64 bindless combinations).
+  Both saved Linux and Bachata Gen8 reference sources accept seven unproven
+  combinations; the corrected source accepts zero, preserves the proven
+  valid case and passes the nonbindless boundary checks. The test covers the
+  driver correction already introduced in R53, not a new driver change.
+- Full host IR suite, original and TLOU2 profiles, including computed pointer
+  scalar table expansion with four entries, descriptor exclusion, and rollback
+  of unresolved requests; HTile, HDR and layered light checks pass.
+
+These tests are the comparative acceptance gate. They do not count each of the
+82 historical real shader IDs as resolved, since their original programs are not
+in the synthetic fixture. No device test is required to continue the source work.
+
+The R51 capture also identified the compute shader 0x306c42603ba4ae00 using
+a 64-entry sampled table at SGPR pair 0:1 with offset 0, stride 32 and all 64
+slots bound. The recovered source had a default of 32. R55 restores 64 only
+for this exact historical layout with a sufficient descriptor budget, reserving
+three 31-extra-descriptor units instead of one. Other shaders retain their
+existing table size. The layout now stores independent flat slots for pointer
+and V# count words rather than assuming physical adjacency. Synthetic tests
+admit both two-word and four-word scattered layouts, reject inconsistent roots
+and bounds, and verify the correct 40-bit address and record count.
+
+`python3 tests/tlou2/table_budget.py --baseline 3872ff6` exercises the exact
+production allocation function with synthetic device limits. R54 allocates
+32 entries (272 flattened words); R55 allocates 64 (528 words), rejects two
+available budget units and accepts three, retains 32 for unrelated hashes,
+rejects snapshot overflow and reuses the existing table without new allocation.
+
+## R56 source checkpoint (not an APK)
+
+Reconstruct correlated V#, T# and S# PHIs/selects for read-only operations
+with a bounded binding budget. Rebuild uniform branch-local constants at the
+actual use and preserve incoming edge order. Do not duplicate stores or
+atomics or hoist GPU-varying loads. Normalize/split SRT reads before resource
+discovery retains IR references, preserving texture table expressions.
+Descriptor fetches now check actual flat-buffer bounds and do not interpret
+arbitrary instruction flags as slots. Shader metadata version 56.
+
+Synthetic host and GPU-IR suites passed on the restored R55 baseline.
+The same branch-local V# test was rejected by R55 and accepted by R56;
+R55 interpreted a PHI type flag as slot 512, R56 rejects it. Tests exercise
+8 correlated image/sampler cases (full descriptors, R128, sampler-only,
+reordered edges, mismatches and resource-budget exhaustion). The 82 original
+GCN programs are not in the available captures: these are synthetic
+regressions, not a claim of 82 successful shader replays. No intermediate APK.
+The existing published R45 driver archive remains selected until a replacement
+is built and verified. The recovered source and patches are checked in.

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/ir/passes/tlou2_raw_srt.h"
 #include "shader_recompiler/ir/passes/tlou2_fog.h"
 #include "shader_recompiler/ir/passes/tlou2_hdr.h"
 #include "common/logging/classes.h"
@@ -110,8 +111,9 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Tlou2::GuardTileLists(program);
     Tlou2::FoldFogReads(program);
     Shader::IR::DumpProgram(program, info, "pre-res-discover.");
+    Shader::Optimization::PrepareSrtOffsetReads(program);
     auto resources = Shader::Optimization::ResourceDiscoverPass(program, profile);
-    Shader::Optimization::FlattenExtendedUserdataPass(program);
+    Shader::Optimization::FlattenExtendedUserdataPass(program, resources);
     Shader::IR::DumpProgram(program, info, "pre-res-patch.");
     Shader::Optimization::ResourcePatchingPass(program.info, resources, profile);
     Tlou2::GuardHdrReads(program);
@@ -149,6 +151,16 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
         Shader::Optimization::InterpolatedIntegerPass(program);
     }
     Tlou2::LowerSampleOffsets(program);
+    if (const auto raw_reads = Tlou2::LowerRawSrtReads(program)) {
+        std::fprintf(stderr, "TLOU2 SRT raw buffers hash=%016llx reads=%u\n",
+                     static_cast<unsigned long long>(info.pgm_hash), raw_reads);
+        Shader::Optimization::DeadCodeEliminationPass(program);
+    }
+    if (Tlou2::Enabled()) {
+        if (const auto pending = Tlou2::CountLiveRawSrtReads(program))
+            std::fprintf(stderr, "TLOU2 SRT live unresolved hash=%016llx reads=%u\n",
+                         static_cast<unsigned long long>(info.pgm_hash), pending);
+    }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
     Shader::IR::DumpProgram(program, info);
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "tlou2_srt_offset.h"
 #include "shader_recompiler/tlou2_table_limits.h"
 #include "shader_recompiler/ir/passes/tlou2_cube.h"
 #include "shader_recompiler/ir/passes/tlou2_sample_index.h"
@@ -193,11 +194,14 @@ using SharpSources = boost::container::small_vector<const IR::Inst*, 4>;
 SharpLocation SharpLocationFromSource(const IR::Inst* inst) {
     SharpLocation location{};
     if (inst->GetOpcode() == IR::Opcode::GetUserData) {
-        return static_cast<SharpLocation>(inst->Arg(0).ScalarReg());
+        const auto slot=static_cast<SharpLocation>(inst->Arg(0).ScalarReg());
+        return slot<NUM_USER_DATA_REGS?slot:UNKNOWN_LOCATION;
     } else if (inst->GetOpcode() == IR::Opcode::ReadConstBuffer) {
         location = inst->Flags<IR::BufferInstInfo>().flatbuf_off_dw;
-    } else {
+    } else if (inst->GetOpcode()==IR::Opcode::ReadConst) {
         location = inst->Flags<SharpLocation>();
+    } else {
+        return UNKNOWN_LOCATION;
     }
     if (location == 0) {
         LOG_WARNING(Render_Recompiler, "Sharp source was not flatenned");
@@ -312,7 +316,8 @@ static TableMatch MatchSharpTable(const SharpReference& sharp, SrtGvnTable& valu
         auto* base = load->Arg(0).TryInst();
         const u32 width = buffer ? 4 : 2;
         if (!base || base->NumArgs() != width) return {};
-        u32 pointer = 0;
+        GowImageTable pointer_layout{};
+        pointer_layout.buffer=buffer;
         for (u32 k = 0; k < width; ++k) {
             auto* part = base->Arg(k).TryInst();
             if (!part) return {};
@@ -323,22 +328,34 @@ static TableMatch MatchSharpTable(const SharpReference& sharp, SrtGvnTable& valu
             } else if (part->GetOpcode() == IR::Opcode::ReadConst) {
                 pos = part->Flags<u16>();
                 if (!pos) return {};
+            } else if (Tlou2::Enabled() && part->GetOpcode() == IR::Opcode::ReadConstBuffer) {
+                pos = part->Flags<IR::BufferInstInfo>().flatbuf_off_dw;
+                if (!pos) return {};
             } else return {};
-            if (!k) pointer = pos;
-            if (pos != pointer + k) return {};
+            if (pos>=UNKNOWN_LOCATION) return {};
+            if (!k) pointer_layout.pointer=static_cast<u16>(pos);
+            else if (pos!=u32(pointer_layout.pointer)+k) {
+                if (!Tlou2::Enabled()) return {};
+                pointer_layout.pointer_tail[k-1]=static_cast<u16>(pos);
+            }
         }
         IR::Value index;
         u32 offset{}, stride{};
-        if (!SplitTableOffset(load->Arg(1), index, offset, stride)) return {};
+        if (!SplitTableOffset(load->Arg(1), index, offset, stride) &&
+            (!Tlou2::Enabled() || !Tlou2::SplitNestedSrtOffset(load->Arg(1), index, offset, stride)))
+            return {};
         if (!n) {
-            result.layout = {offset, static_cast<u16>(stride), static_cast<u16>(pointer),
-                             0, 32, buffer};
+            result.layout=pointer_layout;
+            result.layout.offset=offset;
+            result.layout.stride=static_cast<u16>(stride);
+            result.layout.count=32;
             result.index = index;
         } else if ((index != result.index &&
                     values.GetValueNumber(index) != values.GetValueNumber(result.index)) ||
                    offset != result.layout.offset + 4*n ||
-                   pointer != result.layout.pointer || buffer != result.layout.buffer ||
-                   stride != result.layout.stride) return {};
+                   pointer_layout.pointer != result.layout.pointer ||
+                   pointer_layout.pointer_tail != result.layout.pointer_tail ||
+                   buffer != result.layout.buffer || stride != result.layout.stride) return {};
     }
     return result;
 }
@@ -370,12 +387,16 @@ static const char* PrepareImageTable(Info& info, ImageResource& image, const Tab
     // Sixteen bounded entries and one permanently null sink. An out-of-range
     // store must never overwrite the last valid volume.
     if (image.is_written) layout.count = 17;
-    if (layout.pointer + (layout.buffer ? 4u : 2u) > info.srt_info.flattened_bufsize_dw)
+    else if (Tlou2::Enabled() && layout.PointerWord(1)==u32(layout.pointer)+1)
+        layout.count=Tlou2::SampledTableCount(info.pgm_hash,
+            info.sw_stage==SwStage::Compute,image.is_written,layout.buffer,
+            layout.pointer,layout.offset,layout.stride);
+    if (!layout.PointerFits(info.srt_info.flattened_bufsize_dw))
         return "pointer";
     u32 tables = 0;
     for (const auto& other : info.images) {
         if (!other.table.count) continue;
-        ++tables;
+        tables+=Tlou2::Enabled()?Tlou2::TableBudgetUnits(other.table.count):1u;
         layout.flat = other.table.flat;
         if (image.is_cube_table == other.is_cube_table && layout == other.table && image.is_written == other.is_written && image.sharp_fetch == other.sharp_fetch &&
             image.is_array == other.is_array && image.is_depth == other.is_depth &&
@@ -385,8 +406,9 @@ static const char* PrepareImageTable(Info& info, ImageResource& image, const Tab
         }
     }
     const u32 budget = info.sw_stage == SwStage::Compute ? EmulatorSettings.gow_compute_tables : Tlou2::graphics_tables;
-    if (tables >= budget) return "device-budget";
-    if (info.srt_info.flattened_bufsize_dw > 0xffffu - 256) return "snapshot-limit";
+    const u32 requested=Tlou2::Enabled()?Tlou2::TableBudgetUnits(layout.count):1u;
+    if (tables>=budget || requested>budget-tables) return "device-budget";
+    if (info.srt_info.flattened_bufsize_dw > 0xffffu - 8u*layout.count) return "snapshot-limit";
     layout.flat = static_cast<u16>(info.srt_info.flattened_bufsize_dw);
     info.srt_info.flattened_bufsize_dw += 8u * layout.count;
     info.flattened_ud_buf.resize(info.srt_info.flattened_bufsize_dw);
@@ -437,8 +459,17 @@ void PatchImageSharp(const TableMatch& match, const ResourceDiscovery& resource,
     };
 
     bool missing = true;
-    for (const auto loc : image_res.sharp_fetch.offsets) missing &= loc == UNKNOWN_LOCATION;
-    if (missing && EmulatorSettings.gow_image_tables && !needs_mip_storage_fallback) {
+    bool partially_missing = false;
+    for (const auto loc : image_res.sharp_fetch.offsets) {
+        missing &= loc == UNKNOWN_LOCATION;
+        partially_missing |= loc == UNKNOWN_LOCATION;
+    }
+    // A partially flattened T# still cannot be represented as a scalar
+    // descriptor. Only take the table route if all eight original loads
+    // have already been proven to describe one indexed record.
+    const bool indexed_incomplete = Tlou2::Enabled() && match.layout.count && partially_missing;
+    if ((missing || indexed_incomplete) && EmulatorSettings.gow_image_tables &&
+        !needs_mip_storage_fallback) {
         image_res.is_cube_table = Tlou2::Enabled() && Tlou2::CubeCoordinates(inst);
         const char* result = PrepareImageTable(info, image_res, match);
         const auto& t = match.layout;

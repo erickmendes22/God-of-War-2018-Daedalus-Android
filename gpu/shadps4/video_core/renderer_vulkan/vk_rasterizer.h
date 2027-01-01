@@ -135,7 +135,8 @@ public:
         scheduler.WaitDeferredSignals();
     }
     /// Runs `signal` after the guest memory copies issued so far, without waiting here.
-    static void SyncSrtRead(void* self, uint64_t address, uint64_t bytes);
+    static bool SyncSrtRead(void* self, uint64_t address, uint64_t bytes);
+    static bool SnapshotSrtRead(void* self, uint64_t address, void* dst, uint64_t bytes);
     void SignalAfterGpu(std::function<void()> signal) {
         texture_cache.PublishFenceReadbacks();
         scheduler.SignalAfterGpu(std::move(signal));

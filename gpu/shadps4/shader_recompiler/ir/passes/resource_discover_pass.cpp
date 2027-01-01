@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/assert.h"
+#include "shader_recompiler/ir/passes/tlou2_buffer_phi.h"
+#include <cstdio>
+#include <unordered_set>
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/program.h"
@@ -381,6 +384,34 @@ void DiscoverImageSharp(IR::Block& block, IR::Inst& inst, ResourceDiscoveryList&
 }
 
 ResourceDiscoveryList ResourceDiscoverPass(IR::Program& program, const Profile& profile) {
+    if (Tlou2::Enabled()) {
+        const auto available=[&](bool images, bool sampler) {
+            std::unordered_set<const IR::Inst*> handles;
+            unsigned unknown=0;
+            for (auto* block:program.blocks)
+                for (auto& op:*block)
+                    if ((!images && IsBufferInstruction(op)) ||
+                        (images && !sampler && IsImageInstruction(op)) ||
+                        (sampler && op.GetOpcode()==IR::Opcode::ImageSampleRaw)) {
+                        if (auto* h=op.Arg(sampler?1:0).TryInst()) handles.insert(h);
+                        else ++unknown;
+                    }
+            const auto used=handles.size()+unknown+(sampler?program.info.samplers.size():
+                images?program.info.images.size():program.info.buffers.size());
+            const unsigned limit=(sampler?NUM_SAMPLERS:images?NUM_IMAGES:NUM_BUFFERS)-4;
+            return used<limit?unsigned(limit-used):0u;
+        };
+        if (const auto count=Tlou2::SplitBufferSharpPhis(program,std::min(24u,available(false,false))))
+            std::fprintf(stderr,"TLOU2 SRT buffer PHI hash=%016llx split=%u\n",
+                static_cast<unsigned long long>(program.info.pgm_hash),count);
+        if (const auto count=Tlou2::SplitBoundedBufferTableReads(program,std::min(24u,available(false,false))))
+            std::fprintf(stderr,"TLOU2 SRT V# table hash=%016llx split=%u\n",
+                static_cast<unsigned long long>(program.info.pgm_hash),count);
+        if (const auto count=Tlou2::SplitImageSharpPhis(program,
+                std::min({8u,available(true,false),available(true,true)})))
+            std::fprintf(stderr,"TLOU2 SRT image PHI hash=%016llx split=%u\n",
+                static_cast<unsigned long long>(program.info.pgm_hash),count);
+    }
     ResourceDiscoveryList sharp_usages;
 
     for (IR::Block* const block : program.blocks) {

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstring>
+#include <span>
 #include <bit>
 #include <algorithm>
 #include "shader_recompiler/tlou2_gpu.h"
@@ -39,10 +40,10 @@ struct SharpFetch {
 
     template <u32 num_dwords = N>
         requires(num_dwords <= N)
-    constexpr bool Fetch(const u32* flatbuf, T* out) const {
+    constexpr bool Fetch(std::span<const u32> flatbuf, T* out) const {
         u8 mask = load_mask;
         for (u32 i = 0; i < num_dwords; i++) {
-            if (offsets[i] == UNKNOWN_LOCATION) {
+            if (((load_mask >> i)&1) && (offsets[i] == UNKNOWN_LOCATION || offsets[i]>=flatbuf.size())) {
                 return false;
             }
         }
@@ -69,6 +70,8 @@ enum class SharpFetchPostOp : u8 {
     ForceRepeatXyzClamp,
     ForceLastTexelXyClamp,
     ClearAnisoRatioAndThreshold,
+    // A scalar-memory pointer, not a native V# descriptor.
+    RawSrtPointer,
 };
 
 enum class BufferType : u8 {
@@ -96,10 +99,24 @@ struct BufferResource {
 
     constexpr AmdGpu::Buffer GetSharp(const auto& info) const noexcept {
         AmdGpu::Buffer buffer;
-        if (!sharp_fetch.Fetch(info.FlatUserData().data(), &buffer)) {
+        if (post_op == SharpFetchPostOp::RawSrtPointer &&
+            (sharp_fetch.offsets[0] >= info.FlatUserData().size() ||
+             sharp_fetch.offsets[1] >= info.FlatUserData().size())) {
             return AmdGpu::Buffer::Null();
         }
-        if (post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {
+        if (!sharp_fetch.Fetch(info.FlatUserData(), &buffer)) {
+            return AmdGpu::Buffer::Null();
+        }
+        if (post_op == SharpFetchPostOp::RawSrtPointer) {
+            // GCN scalar pointers carry a 48-bit address. V# supports 40 bits;
+            // reject rather than truncate an address outside that aperture.
+            const auto flat = info.FlatUserData();
+            const auto hi_slot = sharp_fetch.offsets[1];
+            if (hi_slot >= flat.size() || (flat[hi_slot] & 0xff00u) ||
+                !buffer.base_address || (buffer.base_address & 3u)) {
+                return AmdGpu::Buffer::Null();
+            }
+        } else if (post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {
             reinterpret_cast<u32*>(&buffer)[1] |= post_op_dw1_mask;
         } else if (post_op == SharpFetchPostOp::OffsetByProgramBase) {
             buffer.base_address += info.ProgramBase();
@@ -126,8 +143,25 @@ struct GowImageTable {
     u16 flat{};
     u8 count{};
     bool buffer{};
+    // Separate SRT loads are not guaranteed to have adjacent flat slots.
+    // UNKNOWN_LOCATION keeps the legacy contiguous representation.
+    std::array<u16,3> pointer_tail{UNKNOWN_LOCATION,UNKNOWN_LOCATION,UNKNOWN_LOCATION};
+    u32 PointerWord(u32 word) const noexcept {
+        if (!word) return pointer;
+        return pointer_tail[word-1]==UNKNOWN_LOCATION ? u32(pointer)+word : pointer_tail[word-1];
+    }
+    bool PointerFits(u32 limit) const noexcept {
+        for (u32 i=0;i<(buffer?4u:2u);++i)
+            if (PointerWord(i)>=limit) return false;
+        return true;
+    }
     bool operator==(const GowImageTable&) const = default;
 };
+
+// Renderer installs a read-only validation hook before submitting draws.
+// Without it (offline IR tests) only structural validation is possible.
+using TableImageValidator = bool (*)(const AmdGpu::Image&, bool storage);
+inline std::atomic<TableImageValidator> g_tlou2_table_image_valid{nullptr};
 
 struct ImageResource {
     SharpFetch<AmdGpu::Image> sharp_fetch{};
@@ -163,7 +197,13 @@ struct ImageResource {
              image.GetDataFmt() == AmdGpu::DataFormat::Format32_32_32 ||
              image.GetNumberFmt() == AmdGpu::NumberFormat::Ubscaled))
             return AmdGpu::Image::Null(is_depth);
-        return FinishSharp(image);
+        image = FinishSharp(image);
+        if (Tlou2::Enabled() && image) {
+            const auto validate = g_tlou2_table_image_valid.load(std::memory_order_acquire);
+            if (validate && !validate(image, is_written))
+                return AmdGpu::Image::Null(is_depth);
+        }
+        return image;
     }
 
     AmdGpu::Image GetSharp(const auto& info) const noexcept {
@@ -199,7 +239,7 @@ struct ImageResource {
             }
         }
         AmdGpu::Image image{};
-        if (table.count || !Fetch(info.FlatUserData().data(), &image)) {
+        if (table.count || !Fetch(info.FlatUserData(), &image)) {
             return AmdGpu::Image::Null(is_depth);
         }
         // Exclude impossible temporal inputs before selecting a shader variant.
@@ -238,7 +278,7 @@ struct ImageResource {
         return image;
     }
 
-    constexpr bool Fetch(const u32* flatbuf, AmdGpu::Image* out) const {
+    constexpr bool Fetch(std::span<const u32> flatbuf, AmdGpu::Image* out) const {
         if (!is_r128) {
             // Fetch full 8 byte T#
             return sharp_fetch.Fetch(flatbuf, out);
@@ -273,8 +313,9 @@ struct SamplerResource {
 
     constexpr AmdGpu::Sampler GetSharp(const auto& info) const noexcept {
         AmdGpu::Sampler sampler{};
-        sharp_fetch.Fetch(info.FlatUserData().data(), &sampler);
+        if (!sharp_fetch.Fetch(info.FlatUserData(), &sampler)) return {};
         if (post_op == SharpFetchPostOp::DisableAnisoIfSingleLod) {
+            if (post_op_tsharp_dw3_off>=info.FlatUserData().size()) return {};
             const u32 tsharp_dw3 = info.FlatUserData()[post_op_tsharp_dw3_off];
             if (((tsharp_dw3 >> 12) & 0xff) == 0) {
                 sampler.max_aniso.Assign(AmdGpu::AnisoRatio::One);
@@ -300,6 +341,8 @@ struct FMaskResource {
     SharpLocation sharp_idx;
 
     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
+        if (size_t(sharp_idx)+sizeof(AmdGpu::Image)/sizeof(u32)>info.FlatUserData().size())
+            return AmdGpu::Image::Null(false);
         return info.template ReadUdSharp<AmdGpu::Image>(sharp_idx);
     }
 };

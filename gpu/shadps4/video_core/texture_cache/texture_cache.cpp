@@ -659,10 +659,16 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     ResolveReadbacks(address, max_size, true, ReadbackSource::GpuPartialWrite);
     std::scoped_lock lock{mutex};
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
-        // Only consider images that match base address.
-        // TODO: Maybe also consider subresources
         if (image.info.guest_address != address) {
-            return;
+            // Linux port: streaming copies can update a mip inside an
+            // existing texture. Unlike rendered images, an uploaded image
+            // has its authority in buffer memory and must be loaded again.
+            // Do not invalidate a live render target or an alias owner on a
+            // broad storage-buffer binding that happens to overlap it.
+            if (!Shader::Tlou2::Enabled() || max_size<256 || max_size>(64ull<<20) ||
+                True(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty |
+                                    ImageFlagBits::Aliased)) ||
+                !image.Overlaps(address,max_size)) return;
         }
         // Ensure image is reuploaded when accessed again.
         InvalidateAlias(image);
@@ -671,6 +677,55 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
             slot_images[depth_id].flags |= ImageFlagBits::StencilDirty;
         }
     });
+}
+
+// Adapted from Linux port aa8be4e: a shader fill of a layered light surface
+// must not leave the previous frame in the cleared slices. In this cache we
+// can only apply it to an already coherent, non-aliased backing. Do not
+// manufacture contents for newly allocated or CPU-dirty images.
+std::vector<TextureCache::PartialZeroClear> TextureCache::PreparePartialZeroClear(
+    VAddr address, u64 size) {
+    std::vector<PartialZeroClear> result;
+    std::scoped_lock lock{mutex};
+    ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
+        const auto& info = image.info;
+        if (!image.backing || image.scene_proxy || info.props.is_block ||
+            info.props.is_depth || info.props.is_volume || info.num_samples != 1 ||
+            info.resources.layers < 2 || info.resources.levels > info.mips_layout.size() ||
+            True(image.flags & (ImageFlagBits::Dirty | ImageFlagBits::Aliased)) ||
+            !image.SafeToDownload()) return;
+        const auto& ci = image.backing->image.image_ci;
+        if (ci.format != info.pixel_format || ci.arrayLayers != info.resources.layers ||
+            ci.mipLevels != info.resources.levels || ci.imageType != vk::ImageType::e2D ||
+            !(ci.usage & vk::ImageUsageFlagBits::eTransferDst)) return;
+        auto ranges = Tlou2::WholeLayers(info.guest_address, info.guest_size,
+            std::span<const ImageInfo::MipInfo>{info.mips_layout}.first(info.resources.levels),
+            info.resources.layers, address, size);
+        if (!ranges.empty())
+            result.push_back({id, image.image_uid, image.GetImage(), std::move(ranges)});
+    });
+    return result;
+}
+
+void TextureCache::ApplyPartialZeroClear(const std::vector<PartialZeroClear>& clears) {
+    std::scoped_lock lock{mutex};
+    for (const auto& entry : clears) {
+        auto* image = TryGetImage(entry.id, entry.uid);
+        if (!image || !image->backing || image->GetImage() != entry.backing ||
+            True(image->flags & (ImageFlagBits::CpuDirty | ImageFlagBits::MaybeCpuDirty |
+                                 ImageFlagBits::Aliased))) continue;
+        for (const auto& range : entry.ranges) {
+            static std::atomic_uint reported{};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 24)
+                std::fprintf(stderr, "TLOU2 layered clear addr=%llx mip=%u first=%u count=%u\n",
+                    static_cast<unsigned long long>(image->info.guest_address),
+                    range.level, range.first, range.count);
+            runtime.ClearImage(image,
+                {.base = {.level=range.level, .layer=range.first},
+                 .extent = {.levels=1, .layers=range.count}},
+                vk::ClearValue{.color={}});
+        }
+    }
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
@@ -1354,11 +1409,20 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
         return image_ids.back();
     }
     if (!image_ids.empty()) {
-        for (s32 i = 0; i < image_ids.size(); ++i) {
-            Image& image = slot_images[image_ids[i]];
-            if (image.info.guest_size == size) {
-                return image_ids[i];
-            }
+        ImageId newest{};
+        for (const auto id:image_ids) {
+            Image& image=slot_images[id];
+            if (image.info.guest_size!=size) continue;
+            if (!Shader::Tlou2::Enabled()) return id;
+            // Linux port: a pool address can have several equally sized
+            // live images. Copy the newest valid allocation, not the first
+            // registration, which can still contain an old shadow map.
+            if (!newest || image.tick_accessed_last>slot_images[newest].tick_accessed_last)
+                newest=id;
+        }
+        if (newest) {
+            TouchImage(slot_images[newest]);
+            return newest;
         }
         LOG_WARNING(Render_Vulkan,
                     "Failed to find exact image match for copy addr={:#x}, size={:#x}", address,

@@ -1,0 +1,114 @@
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index e5b62248..a30db50f 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -179,16 +179,7 @@ ir3_nir_should_vectorize_mem(unsigned align_mul, unsigned align_offset,
+    if (!nir_num_components_valid(num_components))
+       return false;
+    if (hole_size > 0)
+-      return compiler->gen == 8 && compiler->has_isam_ssbo &&
+-             compiler->info->props.has_isam_v &&
+-             er11_read_span(align_mul, align_offset, bit_size, num_components,
+-                            hole_size, low, high) &&
+-             // Fixed offsets compete with adjacent vec4 groups and may
+-             // add a preamble load. Preserve the ER8 grouping for them.
+-             !nir_src_is_const(low->src[1]) && !nir_src_is_const(high->src[1]) &&
+-             // Linked vertex loads lose SS/SY latency hiding when grouped.
+-             nir_cf_node_get_function(&low->instr.block->cf_node)
+-                   ->function->shader->info.stage != MESA_SHADER_VERTEX;
++      return false;
+ 
+    unsigned byte_size = bit_size / 8;
+ 
+@@ -1693,16 +1684,10 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+       }
+    }
+ 
+-   const enum nir_lower_non_uniform_access_type non_uniform_access_types =
+-      nir_lower_non_uniform_ubo_access | nir_lower_non_uniform_ssbo_access |
+-      nir_lower_non_uniform_get_ssbo_size |
+-      nir_lower_non_uniform_texture_access |
+-      nir_lower_non_uniform_texture_query | nir_lower_non_uniform_image_access |
+-      nir_lower_non_uniform_image_query;
+-
+-   if (nir_has_non_uniform_access(s, non_uniform_access_types))
+-      progress |= OPT(s, nir_opt_non_uniform_access);
+-
++   /* TLOU2's dynamically indexed SRTs carry NonUniform annotations. Keep
++    * those qualifiers through IR3, as on the Linux 26.2.6 path. The backend
++    * can still encode uniform immediates without the extra NIR flag-removal
++    * pass. */
+    /* Move large constant variables to the constants attached to the NIR
+     * shader, which we will upload in the immediates range.  This generates
+     * amuls, so we need to clean those up after.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index c4835477..70d96c81 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4960,7 +4960,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+    struct tu_cs *cs, state_cs;
+ 
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+-      if (CHIP == A8XX && descriptors_state->max_sets_bound == 1 &&
++      if (false && CHIP == A8XX && descriptors_state->max_sets_bound == 1 &&
+           !descriptors_state->max_dynamic_offset_size) {
+          tu_cs_memory mem;
+          VkResult result = er15_alloc<1>(&cmd->sub_cs, 5, &mem);
+@@ -8463,7 +8463,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
+       compute ? &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
+       &cmd->state.program->shared_consts;
+ 
+-   if (CHIP == A8XX && !compute && cmd->state.program->er11_shared_only &&
++   if (false && CHIP == A8XX && !compute && cmd->state.program->er11_shared_only &&
+        shared_consts->type == IR3_PUSH_CONSTS_SHARED_PREAMBLE &&
+        shared_consts->dwords && shared_consts->dwords < 127) {
+       const unsigned n = shared_consts->dwords;
+@@ -10449,7 +10449,7 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
+             num_consts = 8; // same two vec4 slots, initialized subgroup size
+          }
+          auto &last = cmd->state.er11_last;
+-         if (CHIP == A8XX && er11_match(last, &driver_params, num_consts)) {
++         if (false && CHIP == A8XX && er11_match(last, &driver_params, num_consts)) {
+             iova = last.iova;
+             cmd->state.er11_reused++;
+          } else {
+@@ -10680,7 +10680,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    // Direct CS constants have no embedded addresses. Emit at the same
+    // point after the flush, avoiding a separate IB and its four dwords.
+    const auto &constants = shader->const_state;
+-   if (CHIP == A8XX && !info->indirect && !constants.num_inline_ubos &&
++   if (false && CHIP == A8XX && !info->indirect && !constants.num_inline_ubos &&
+        !constants.num_bindless_base_addresses) {
+       tu_emit_cs_consts<CHIP>(
+          cmd, cs, shader, tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+index 1d9b95af..057a38db 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -1191,13 +1191,6 @@ write_buffer_descriptor(const struct tu_device *device,
+                         const VkDescriptorBufferInfo *buffer_info)
+ {
+    VkDescriptorAddressInfoEXT addr = buffer_info_to_address(buffer_info);
+-   if constexpr (CHIP == A8XX) {
+-      const auto &p = device->physical_device->info->props;
+-      if (p.storage_8bit && p.storage_16bit && p.has_isam_v) {
+-         er11_ssbo_pair(dst, addr.address, uint32_t(addr.range));
+-         return;
+-      }
+-   }
+    if constexpr (CHIP == A7XX || CHIP == A8XX) {
+       const auto *physical = device->physical_device;
+       const auto &props = physical->info->props;
+@@ -1841,6 +1834,12 @@ tu_CreateDescriptorUpdateTemplate(
+       templ->r8_kind == tu_r8_template_kind::plain ?
+       er8_plan(templ->er8_runs, templ->entry, templ->entry_count) : 0;
+ 
++   // TLOU2: keep array and sparse table updates on the reference Vulkan
++   // writer, including adjacent scalar entries and null descriptors.
++   templ->er_complete_bytes = 0;
++   templ->er8_count = 0;
++   templ->r8_kind = tu_r8_template_kind::generic;
++
+    *pDescriptorUpdateTemplate =
+       tu_descriptor_update_template_to_handle(templ);
+ 

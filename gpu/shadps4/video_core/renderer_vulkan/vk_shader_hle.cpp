@@ -289,7 +289,7 @@ static bool ExecuteTitleTransfer(const Shader::Info& info, const AmdGpu::Compute
     const u64 addr = (u64(ud[1]&0xffffu)<<32) | ud[0];
     if (!ValidRange(addr,sizeof(T)) || !mapped(addr,sizeof(T))) return false;
     r.DrainDrawPipe();
-    Rasterizer::SyncSrtRead(&r,addr,sizeof(T));
+    if (!Rasterizer::SyncSrtRead(&r,addr,sizeof(T))) return false;
     T table{};
 #ifdef __ANDROID__
     if (!runtime_memory_is_mapped(addr,sizeof(T))) return false;

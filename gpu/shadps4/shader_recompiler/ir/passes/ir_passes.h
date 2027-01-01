@@ -26,7 +26,8 @@ void DeadCodeEliminationPass(IR::Program& program);
 /// gow3: exact integers from interpolated float varyings on GPUs without manual interpolation.
 void InterpolatedIntegerPass(IR::Program& program);
 void ConstantPropagationPass(IR::BlockList& program);
-void FlattenExtendedUserdataPass(IR::Program& program);
+void PrepareSrtOffsetReads(IR::Program& program);
+void FlattenExtendedUserdataPass(IR::Program& program, const ResourceDiscoveryList& resources);
 void ReadLaneEliminationPass(IR::Program& program);
 ResourceDiscoveryList ResourceDiscoverPass(IR::Program& program, const Profile& profile);
 void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& sharp_usages,

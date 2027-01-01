@@ -44,20 +44,30 @@ struct TlouBootPacket {
 // Only pipeline selection owns the command stream. Compiler workers and
 // diagnostic replays must not submit or wait on their own work.
 struct SrtScope {
-    using Read = void(*)(void*,uint64_t,uint64_t);
+    using Read = bool(*)(void*,uint64_t,uint64_t);
+    using Snapshot = bool(*)(void*,uint64_t,void*,uint64_t);
     void* owner;
     Read read;
+    Snapshot snapshot;
     SrtScope* previous;
     static inline thread_local SrtScope* current=nullptr;
-    SrtScope(void* context,Read callback):owner(context),read(callback),previous(current) {
+    SrtScope(void* context,Read callback,Snapshot capture=nullptr)
+        :owner(context),read(callback),snapshot(capture),previous(current) {
         if (Enabled()) current=this;
     }
     ~SrtScope() { current=previous; }
     SrtScope(const SrtScope&)=delete;
-    static void Before(uint64_t address,uint64_t size) {
+    static bool TrySnapshot(uint64_t address,void* dst,uint64_t size) {
         constexpr uint64_t limit=1ull<<40;
-        if (!current || !address || !size || address>=limit || size>limit-address) return;
-        current->read(current->owner,address,size);
+        return current && current->snapshot && dst && address && size &&
+            address<limit && size<=limit-address &&
+            current->snapshot(current->owner,address,dst,size);
+    }
+    static bool Before(uint64_t address,uint64_t size) {
+        constexpr uint64_t limit=1ull<<40;
+        if (!current) return true;
+        if (!address || !size || address>=limit || size>limit-address) return false;
+        return current->read(current->owner,address,size);
     }
 };
 

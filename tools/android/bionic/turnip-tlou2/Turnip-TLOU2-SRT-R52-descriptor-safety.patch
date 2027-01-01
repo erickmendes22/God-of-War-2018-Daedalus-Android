@@ -1,0 +1,113 @@
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -595,7 +595,10 @@
+                   offset);
+    descriptor_stride = bind_layout->size / (4 * FDL6_TEX_CONST_DWORDS);
+
+-   bool can_speculate_descriptor = true;
++   /* A variable-sized binding may have zero allocated descriptors. */
++   bool can_speculate_descriptor = bind_layout->array_size != 0 &&
++      (!set_layout->has_variable_descriptors ||
++       binding != set_layout->binding_count - 1);
+
+    if (deref->deref_type != nir_deref_type_var) {
+       assert(deref->deref_type == nir_deref_type_array);
+@@ -607,7 +610,8 @@
+          can_speculate_descriptor_load(deref->arr.index, set_layout, binding);
+    }
+
+-   *descriptor_valid = !bind_layout->partially_bound &&
++   /* The same accumulator can represent both texture and sampler. */
++   *descriptor_valid &= !bind_layout->partially_bound &&
+       can_speculate_descriptor;
+
+    return bindless_resource_ir3(b, set, desc_offset, can_speculate_descriptor);
+@@ -643,9 +647,15 @@
+
+    nir_def *descriptor_offset =
+       nir_iadd_imm(b, nir_imul_imm(b, bindless->src[0].ssa, FDL6_TEX_CONST_DWORDS * 4), first_dword * 4);
++   /* Reading raw descriptor memory is safe to hoist only if the originating
++    * handle proved its descriptor address in bounds. Dynamic SRT accesses
++    * must remain under the shader's original control flow. */
++   unsigned access = ACCESS_NON_WRITEABLE;
++   if (nir_intrinsic_access(bindless) & ACCESS_CAN_SPECULATE)
++      access |= ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
+    return nir_load_global_offset(
+       b, num_dwords, 32, nir_pack_64_2x32(b, set_base), descriptor_offset,
+-      .access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE),
++      .access = static_cast<enum gl_access_qualifier>(access),
+       .align_mul = 4, .align_offset = 0);
+ }
+
+@@ -740,11 +750,11 @@
+    if ((instr->intrinsic == nir_intrinsic_image_deref_load ||
+         instr->intrinsic == nir_intrinsic_image_deref_sparse_load ||
+         instr->intrinsic == nir_intrinsic_image_deref_size ||
+-        instr->intrinsic == nir_intrinsic_image_deref_samples) &&
+-       descriptor_valid) {
+-      nir_intrinsic_set_access(instr,
+-                               static_cast<gl_access_qualifier>(nir_intrinsic_access(instr) |
+-                                                                ACCESS_CAN_SPECULATE));
++        instr->intrinsic == nir_intrinsic_image_deref_samples)) {
++      unsigned access = nir_intrinsic_access(instr) & ~ACCESS_CAN_SPECULATE;
++      if (descriptor_valid)
++         access |= ACCESS_CAN_SPECULATE;
++      nir_intrinsic_set_access(instr, static_cast<gl_access_qualifier>(access));
+    }
+
+    nir_rewrite_image_intrinsic(instr, bindless,
+@@ -1175,7 +1185,8 @@
+           struct tu_shader *shader, const struct tu_pipeline_layout *layout,
+           uint32_t read_only_input_attachments, bool dynamic_renderpass)
+ {
+-   tex->can_speculate = true;
++   tex->can_speculate = !(tex->texture_non_uniform || tex->sampler_non_uniform ||
++                          tex->texture_2_non_uniform || tex->sampler_2_non_uniform);
+
+    if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
+        tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+@@ -1413,11 +1424,11 @@
+    if ((intrin->intrinsic == nir_intrinsic_load_ubo ||
+         intrin->intrinsic == nir_intrinsic_load_ssbo ||
+         intrin->intrinsic == nir_intrinsic_load_uav_ir3 ||
+-        intrin->intrinsic == nir_intrinsic_get_ssbo_size) &&
+-       can_speculate) {
+-      nir_intrinsic_set_access(intrin,
+-                               static_cast<gl_access_qualifier>(nir_intrinsic_access(intrin) |
+-                                                                ACCESS_CAN_SPECULATE));
++        intrin->intrinsic == nir_intrinsic_get_ssbo_size)) {
++      unsigned access = nir_intrinsic_access(intrin) & ~ACCESS_CAN_SPECULATE;
++      if (can_speculate)
++         access |= ACCESS_CAN_SPECULATE;
++      nir_intrinsic_set_access(intrin, static_cast<gl_access_qualifier>(access));
+    }
+
+    /* We need to communicate this to descriptor lowering, which happens in a
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -2202,6 +2202,9 @@
+    bool in_preamble = false;
+    nir_foreach_block (block, entrypoint) {
+       nir_foreach_instr (instr, block) {
++         if (in_preamble && instr->type == nir_instr_type_tex &&
++             !nir_instr_as_tex(instr)->can_speculate)
++            return false;
+          if (instr->type != nir_instr_type_intrinsic)
+             continue;
+
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -809,6 +809,13 @@
+             (!descs[0] || is_descriptor_prefetch_speculatable(descs[0])) &&
+             (!descs[1] || is_descriptor_prefetch_speculatable(descs[1]));
+
++         /* Descriptor prefetch is only an optimization. When a dynamic
++          * handle is valid solely inside the original shader control flow,
++          * rematerializing it in the preamble can access an unbound slot.
++          * Leave the ordinary descriptor read in place instead. */
++         if (!is_speculatable)
++            continue;
++
+          /* If the preamble hasn't been created then this descriptor isn't a
+           * duplicate and we will definitely insert an instruction, so create
+           * the preamble if it hasn't already been created.

@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <span>
+#include "shader_recompiler/tlou2_gpu.h"
 #include <vector>
 #include <boost/container/static_vector.hpp>
 #include "common/assert.h"
@@ -75,6 +77,7 @@ struct InfoPersistent {
     bool has_fetch_shader{};
     bool has_bitwise_xor{};
     bool uses_dma{};
+    u32 live_srt_unresolved{}; // post-DCE; retained in the private shader cache
 
     InfoPersistent() = default;
     InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
@@ -120,6 +123,14 @@ struct Info : InfoPersistent {
     std::span<const u32> user_data;
     std::vector<u32> flattened_ud_buf;
     PersistentSrtInfo srt_info;
+    // Compilation-time scalar table metadata. The walker and emitted SPIR-V
+    // already contain the table layout, so runtime snapshots need no map.
+    struct ScalarTable { u32 slot, first, count, stride; };
+    std::vector<ScalarTable> scalar_tables;
+    const ScalarTable* FindScalarTable(u32 slot) const {
+        for (const auto& table:scalar_tables) if (table.slot==slot) return &table;
+        return nullptr;
+    }
 
     AttributeFlags loads{};
     AttributeFlags stores{};
@@ -240,11 +251,23 @@ struct Info : InfoPersistent {
 
     void RefreshGowTable(const ImageResource& image);
     void RefreshFlatBuf() {
-        flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+        flattened_ud_buf.resize(std::max<u32>(srt_info.flattened_bufsize_dw, NUM_USER_DATA_REGS));
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
-        std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
-        if (srt_info.walker_func) {
-            srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
+        if (Tlou2::Enabled()) {
+            // A failed/short walker must never expose the previous draw's descriptors.
+            // The root SRT has sixteen SGPRs even if the stage supplies fewer.
+            std::array<u32, NUM_USER_DATA_REGS> root{};
+            std::copy(user_data.begin(), user_data.end(), root.begin());
+            std::fill(flattened_ud_buf.begin(), flattened_ud_buf.end(), 0);
+            std::copy(root.begin(), root.end(), flattened_ud_buf.begin());
+            if (srt_info.walker_func) {
+                srt_info.walker_func(root.data(), flattened_ud_buf.data());
+            }
+        } else {
+            std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
+            if (srt_info.walker_func) {
+                srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
+            }
         }
         for (const auto& image : images) {
             if (image.table.count) RefreshGowTable(image);

@@ -21,3 +21,7 @@ echo "HTile ownership OK"
 DAEDALUS_TLOU2_GPU=0 "$tmp/hdr_cache"
 DAEDALUS_TLOU2_GPU=1 "$tmp/hdr_cache" active
 echo "HDR cache separation and resolve geometry OK"
+
+"${CXX:-c++}" -std=c++23 -O2 -Ishadps4 "$@" -UNDEBUG ../tests/tlou2/partial_fill.cpp -o "$tmp/partial_fill"
+"$tmp/partial_fill"
+echo "Layered light partial clear ranges OK"

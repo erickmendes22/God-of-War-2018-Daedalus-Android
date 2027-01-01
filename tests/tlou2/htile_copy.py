@@ -30,6 +30,15 @@ int main(){
         assert(live.surface_metas.at(16).clear_mask==-1);
         assert(live.TrackHtileWrite(16,1024,true,true)==5);
         assert(live.surface_metas.at(16).clear_mask==0);
+        auto rebound=one; rebound.owner_uid+=100; rebound.clear_mask=-1;
+        live.RegisterMeta(16,rebound,true);
+        assert(live.surface_metas.at(16).clear_mask==0);
+        assert(live.surface_metas.at(16).owner_uid==rebound.owner_uid);
+        assert(live.TrackHtileWrite(16,1024,true,true)==5);
+        live.ReleaseMeta(16,rebound.owner_uid,true);
+        rebound.owner_uid++;
+        live.RegisterMeta(16,rebound,true);
+        assert(live.surface_metas.at(16).clear_mask==0);
         assert(live.TrackHtileWrite(16,1024,true,false)==1);
         assert(live.surface_metas.at(16).clear_mask==-1);
         assert(live.TrackHtileWrite(32,16384,true,true)==4);

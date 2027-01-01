@@ -333,8 +333,9 @@ void BufferCache::SmallGuestCopy(const Gow3Copy::Item& item) {
     Gow3Copy::QueueCopy(item);
 }
 
-void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
-    const auto flush_request = [this, device_addr, size, is_write] {
+void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks,
+                             bool exact) {
+    const auto flush_request = [this, device_addr, size, is_write, exact] {
         // Another queued fault may already have downloaded this page.
         // Recheck on the serialized GPU command path before touching the arena.
         if (is_write && !memory_tracker->IsRegionGpuModified(device_addr, size)) {
@@ -350,9 +351,11 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         // so the download is widened to a window around the request
         constexpr u64 WindowSize = 512_KB;
         const VAddr arena_end = arena->cpu_addr + arena->size_bytes;
-        const VAddr window_start =
+        // SRT reads must not fail because an unrelated part of the speculative
+        // download window was unmapped. Keep the existing readback page granularity.
+        const VAddr window_start = exact ? device_addr :
             std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), arena->cpu_addr);
-        const VAddr window_end = std::min<VAddr>(
+        const VAddr window_end = exact ? device_addr + size : std::min<VAddr>(
             std::max<VAddr>(window_start + WindowSize, device_addr + size), arena_end);
         // A fault still waits for fresh data. Where nearby GPU writes are
         // sparse, batch their exact ranges into the same transfer and fence.
@@ -361,11 +364,11 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             const char* value=std::getenv("GOW2018_BATCH_BUFFERS");
             return value && *value=='1';
         }();
-        const bool eligible = early && window_end-window_start == WindowSize &&
+        const bool eligible = !exact && early && window_end-window_start == WindowSize &&
                               device_addr + size <= window_end;
         if (eligible) early->Demand(window_start, scheduler.CurrentTick());
         const bool predicted = eligible && early->Find(arena, window_start, scheduler.CurrentTick());
-        if (!predicted && batch && size<=WindowSize && memory_tracker->IsRegionGpuModified(device_addr,size)) {
+        if (!exact && !predicted && batch && size<=WindowSize && memory_tracker->IsRegionGpuModified(device_addr,size)) {
             // Take the widest affordable cluster. Fall back to a smaller
             // one if the larger cluster contains an unrelated dense buffer.
             for (u64 cluster : {4_MB, 2_MB, 1_MB}) {
@@ -405,6 +408,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     const VAddr arena_base = arena->cpu_addr;
+    const bool strict_readback = Shader::Tlou2::Enabled();
     memory_tracker->ForEachDownloadRange<false>(device_addr, size, [&](u64 address, u64 size) {
         const auto add_download = [&](VAddr start, VAddr end) {
             const u64 new_offset = start - arena_base;
@@ -420,7 +424,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
             total_size_bytes += (new_size + align - 1) & mask;
         };
         gpu_modified_ranges.ForEachInRange(address, size, add_download);
-        gpu_modified_ranges.Subtract(address, size);
+        if (!strict_readback) gpu_modified_ranges.Subtract(address, size);
     });
     if (total_size_bytes == 0) {
         return;
@@ -455,6 +459,10 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                 if (landed) {
                     ++early->used;
                     GowGraphicsLog::earlyHits.fetch_add(1, std::memory_order_relaxed);
+                    if (strict_readback) {
+                        for (const auto& copy : copies)
+                            gpu_modified_ranges.Subtract(arena_base + copy.srcOffset, copy.size);
+                    }
                     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
                     return;
                 }
@@ -473,10 +481,19 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     scheduler.Finish();
 
     download.buffer->Invalidate(download.offset, download.size);
+    bool landed = true;
     for (const auto& copy : copies) {
         auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
-        memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-                                copy.size);
+        const bool written = memory->TryWriteBacking(
+            dst_addr, download.mapped + (copy.dstOffset - download.offset), copy.size);
+        landed &= written;
+    }
+    if (strict_readback) {
+        // Backing writes can fail on a reserved or concurrently unmapped VMA.
+        // Keep the GPU ownership and exact ranges until publication succeeds.
+        if (!landed) return;
+        for (const auto& copy : copies)
+            gpu_modified_ranges.Subtract(arena_base + copy.srcOffset, copy.size);
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
 }

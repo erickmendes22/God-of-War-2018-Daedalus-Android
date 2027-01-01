@@ -3,6 +3,7 @@
 #include <atomic>
 #include <optional>
 #include <vector>
+#include <unordered_set>
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/tlou2_gpu.h"
@@ -31,7 +32,7 @@ inline constexpr std::optional<u32> FoldOffset(IR::Opcode op, u32 a, u32 b) {
 // Based on Boboetto/TLOU2-ARM-Launcher a1903eef. A varying offset cannot
 // be folded to a single CPU-side table index. Read each predecessor's value
 // separately, preserving the original control-flow choice in shader IR.
-inline unsigned SplitOffsetReads(IR::Program& program, auto allowed) {
+inline unsigned SplitOffsetReads(IR::Program& program, auto allowed, const std::unordered_set<const IR::Inst*>* protected_reads=nullptr) {
     using namespace IR;
     if (!Enabled() || program.post_order_blocks.empty()) return 0;
     auto* entry = program.post_order_blocks.back();
@@ -46,7 +47,7 @@ inline unsigned SplitOffsetReads(IR::Program& program, auto allowed) {
     std::vector<Candidate> reads;
     for (auto* block : program.blocks) {
         for (auto& op : *block) {
-            if (op.GetOpcode()!=Opcode::ReadConst) continue;
+            if (op.GetOpcode()!=Opcode::ReadConst || (protected_reads && protected_reads->contains(&op))) continue;
             auto* base = op.Arg(0).TryInst();
             auto* index = op.Arg(1).TryInst();
             Candidate candidate{&op,nullptr,{}};

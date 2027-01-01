@@ -3,6 +3,9 @@
 
 #include <unordered_map>
 #include "tlou2_lights.h"
+#include "tlou2_srt_range.h"
+#include "tlou2_scalar_table.h"
+#include "shader_recompiler/ir/passes/resource_pass.h"
 #include "tlou2_phi.h"
 #include "tlou2_split.h"
 #include "shader_recompiler/tlou2_gpu.h"
@@ -253,12 +256,16 @@ PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
 // Only walkers that failed native execution or lack native code take this path.
 // A bad address belongs to one invocation. Keep the shared bytecode immutable.
 template<class T>
-static T ReadSrtWord(const u8* base, u32 offset) {
+static T ReadSrtWord(const u8* base, u32 offset, bool root = false) {
     if (!base) {
         GowGraphicsLog::srtNull.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
-    Shader::Tlou2::SrtScope::Before(reinterpret_cast<uintptr_t>(base)+offset,sizeof(T));
+    if (root && (u64(offset) + sizeof(T) > NUM_USER_DATA_REGS * sizeof(u32))) return 0;
+    T word{};
+    if (!root && Shader::Tlou2::SrtScope::TrySnapshot(
+            reinterpret_cast<uintptr_t>(base)+offset,&word,sizeof(T))) return word;
+    if (!root && !Shader::Tlou2::SrtScope::Before(reinterpret_cast<uintptr_t>(base)+offset,sizeof(T))) return 0;
     sigjmp_buf* const previous = runtime_fault_recover;
     sigjmp_buf recover;
     if (sigsetjmp(recover, 0)) {
@@ -271,7 +278,6 @@ static T ReadSrtWord(const u8* base, u32 offset) {
         return 0;
     }
     runtime_fault_recover = &recover;
-    T word{};
     std::memcpy(&word, base + offset, sizeof(word));
     runtime_fault_recover = previous;
     return word;
@@ -280,7 +286,9 @@ static T ReadSrtWord(const u8* base, u32 offset) {
 // Combine adjacent source/destination words without changing the cache format.
 // Never cross a cache line. A fault retries with the original per-word reader.
 static bool ReadSrtLine(const u8* base, u32 offset, u32* dst, u32 words) {
-    Shader::Tlou2::SrtScope::Before(reinterpret_cast<uintptr_t>(base)+offset,words*4);
+    if (Shader::Tlou2::SrtScope::TrySnapshot(reinterpret_cast<uintptr_t>(base)+offset,dst,words*4))
+        return true;
+    if (!Shader::Tlou2::SrtScope::Before(reinterpret_cast<uintptr_t>(base)+offset,words*4)) return false;
     sigjmp_buf* const previous = runtime_fault_recover;
     sigjmp_buf recover;
     if (sigsetjmp(recover,0)) {
@@ -304,6 +312,13 @@ void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
 
     for (u32 pc = 1;;) {
         const u32 op = code[pc++] & ~OpZeroed;
+        if (op == OpPushComputed) {
+            u64 next{};
+            if (depth == MaxDepth || !PopComputedPointer(values, count, next)) return;
+            stack[depth++] = pointer;
+            pointer = reinterpret_cast<const u8*>(next);
+            continue;
+        }
         if (op >= OpFPFloor32) {
             if (!EvaluateOffset(op, values, count)) return;
             continue;
@@ -314,19 +329,22 @@ void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
             return;
         case OpPushImm:
         case OpPushDyn: {
+            if (depth == MaxDepth || (op == OpPushDyn && !count)) return;
             const u32 offset = (op == OpPushImm ? code[pc++] : values[--count]) << 2;
-            const u64 next = ReadSrtWord<u64>(pointer, offset);
+            const u64 next = ReadSrtWord<u64>(pointer, offset, depth == 0 && Shader::Tlou2::Enabled());
             stack[depth++] = pointer;
             pointer = reinterpret_cast<const u8*>(next & 0xFFFFFFFFFFull);
             break;
         }
         case OpPop:
+            if (!depth) return;
             pointer = stack[--depth];
             break;
         case OpCopyImm:
         case OpCopyDyn: {
+            if (op == OpCopyDyn && !count) return;
             const u32 offset = (op == OpCopyImm ? code[pc++] : values[--count]) << 2;
-            if (op==OpCopyImm && pointer && Shader::Tlou2::SrtScope::current) {
+            if (op==OpCopyImm && depth && pointer && Shader::Tlou2::SrtScope::current) {
                 const u32 slot=code[pc];
                 const u32 room=(64-((reinterpret_cast<uintptr_t>(pointer)+offset)&63u))/4;
                 u32 n=1;
@@ -337,7 +355,7 @@ void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
                     break;
                 }
             }
-            const u32 value = ReadSrtWord<u32>(pointer, offset);
+            const u32 value = ReadSrtWord<u32>(pointer, offset, depth == 0 && Shader::Tlou2::Enabled());
             flat[code[pc++]] = value;
             break;
         }
@@ -409,25 +427,28 @@ void Info::RefreshGowTable(const ImageResource& image) {
     const auto& t = image.table;
     auto& flat = flattened_ud_buf;
     const size_t end = size_t(t.flat) + 8u * t.count;
-    if (!t.count || end > flat.size() || t.pointer + (t.buffer ? 4u : 2u) > t.flat) return;
+    if (!t.count || end > flat.size() || !t.PointerFits(t.flat)) return;
     auto* out = flat.data() + t.flat;
     std::memset(out, 0, t.count * 32u);
-    u64 raw{};
-    std::memcpy(&raw, flat.data() + t.pointer, sizeof(raw));
+    const u64 raw=u64(flat[t.PointerWord(0)]) | (u64(flat[t.PointerWord(1)])<<32);
     const u64 base = raw & 0xffffffffffULL;
     if (!base || (base & 3) || t.stride < 32) return;
     const u64 step = (raw >> 48) & 0x3fff;
-    const u64 limit = t.buffer ? std::min<u64>((step ? step : 1) * flat[t.pointer+2],
+    const u64 limit = t.buffer ? std::min<u64>((step ? step : 1) * flat[t.PointerWord(2)],
                                                 (1ULL << 40) - base) : (1ULL << 40) - base;
     static const bool tlou2 = [] {
         const char* flag = std::getenv("DAEDALUS_TLOU2_LIGHTS");
         return flag && std::strcmp(flag, "1") == 0;
     }();
     const bool light_records = tlou2 && Tlou2::IsLightTable(t.buffer, t.offset, t.stride);
-    if (Tlou2::SrtScope::current) {
-        const u64 span=std::min<u64>(limit,u64(t.count-1)*t.stride+t.offset+32);
-        if (span && span<=((1ULL<<40)-base) && span<=16*1024*1024)
-            Tlou2::SrtScope::Before(base,span);
+    const u32 slots = image.is_written ? t.count - 1u : t.count;
+    // Synchronize only bytes actually read, not the potentially huge prefix of
+    // the allocation. Contiguous descriptors can be synchronized in one run.
+    const bool contiguous = t.stride == 32 && !light_records;
+    bool contiguous_ready = false;
+    if (contiguous && slots) {
+        const u64 span = Tlou2::ContiguousTableBytes(limit, t.offset, slots);
+        if (span) contiguous_ready = Tlou2::SrtScope::Before(base + t.offset, span);
     }
     // Reading a table is speculative. A bad page must not unwind the draw worker.
     sigjmp_buf* const prior = runtime_fault_recover;
@@ -439,17 +460,26 @@ void Info::RefreshGowTable(const ImageResource& image) {
         runtime_fault_recover=prior;
         return;
     }
-    runtime_fault_recover=&guard;
-    const u32 slots = image.is_written ? t.count - 1u : t.count;
+    runtime_fault_recover=prior;
     while (next_slot < slots) {
         const u32 n=next_slot;
         next_slot=n+1;
         const u64 off = t.offset + u64(n) * t.stride;
-        if (off + 32 > limit || base + off + 32 > (1ULL << 40)) break;
+        if (!Tlou2::TableReadFits(limit, off, 32)) break;
+        runtime_fault_recover=prior;
         if (light_records) {
-            const u64 flags = base + u64(n) * t.stride + 33;
-            if (!Core::Memory::Instance()->ClampRangeSize(flags, 1) ||
-                !Tlou2::HasImage(t.stride, *reinterpret_cast<const u8*>(flags))) continue;
+            const u64 flags_offset = u64(n) * t.stride + 33;
+            if (!Tlou2::TableReadFits(limit, flags_offset, 1)) continue;
+            const u64 flags = base + flags_offset;
+            if (!Core::Memory::Instance()->ClampRangeSize(flags, 1)) continue;
+            u8 flag{};
+            if (!Tlou2::SrtScope::TrySnapshot(flags,&flag,1)) {
+                if (!Tlou2::SrtScope::Before(flags, 1)) continue;
+                runtime_fault_recover=&guard;
+                flag = *reinterpret_cast<const u8*>(flags);
+                runtime_fault_recover=prior;
+            }
+            if (!Tlou2::HasImage(t.stride, flag)) continue;
         }
         if (Core::Memory::Instance()->ClampRangeSize(base + off, 32) < 32) {
             if (tlou2) continue;
@@ -458,7 +488,12 @@ void Info::RefreshGowTable(const ImageResource& image) {
         AmdGpu::Image desc{};
         static_assert(sizeof(desc) == 32);
         u32 words[8];
-        std::memcpy(words, reinterpret_cast<const void*>(base + off), 32);
+        if (!Tlou2::SrtScope::TrySnapshot(base+off,words,32)) {
+            if (!contiguous_ready && !Tlou2::SrtScope::Before(base + off, 32)) continue;
+            runtime_fault_recover=&guard;
+            std::memcpy(words, reinterpret_cast<const void*>(base + off), 32);
+            runtime_fault_recover=prior;
+        }
         for (unsigned k = 0; k < 8; ++k) words[k] &= ~image.sharp_fetch.clear_masks[k];
         std::memcpy(&desc, words, 32);
         const auto reserved = [](u32 x) { return x == 2 || x == 3; };
@@ -533,6 +568,11 @@ struct PassInfo {
 
     // Bumped during codegen to assign offsets to readconsts
     u16 dst_off_dw;
+    std::unordered_set<IR::Inst*> non_scalar_reads;
+    std::vector<Info::ScalarTable> scalar_tables;
+    // The two pointer words may be computed independently; never infer
+    // the high word from the address of the low word in that case.
+    std::vector<IR::Inst*> computed_pointer_reads;
 
     PtrUserList* GetUsesAsPointer(IR::Inst* inst) {
         auto it = pointer_uses.find(inst);
@@ -894,6 +934,7 @@ static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
     case IR::Opcode::ConvertU16U32:
     case IR::Opcode::INotEqual64:
     case IR::Opcode::Ballot:
+    case IR::Opcode::BallotFindLsb:
     case IR::Opcode::ShuffleXor:
         return Shader::Tlou2::Enabled();
 #endif
@@ -1158,7 +1199,10 @@ static bool ComputeOffset(SrtProgram& p, PassInfo& pass_info, const IR::Value& o
         return true;
     case IR::Opcode::ReadConst:
     case IR::Opcode::ReadConstBuffer:
-        if (u16 offset = GetFlatbufOffset(pass_info.DeduplicateInstruction(inst)); offset != 0) {
+        if (u16 offset = GetFlatbufOffset(pass_info.DeduplicateInstruction(inst)); offset != 0 &&
+            std::ranges::none_of(pass_info.scalar_tables,[offset](const auto& table) {
+                return offset >= table.slot && offset < table.slot + table.count;
+            })) {
             p.insert(p.end(), {OpFlat, offset});
             return true;
         }
@@ -1204,6 +1248,15 @@ static bool ComputeOffset(SrtProgram& p, PassInfo& pass_info, const IR::Value& o
         if (!Shader::Tlou2::Enabled() || !EmitOperand(p, pass_info, inst->Arg(0))) return false;
         p.insert(p.end(), {OpImm, 0xffffu, OpAnd});
         return true;
+    case IR::Opcode::BallotFindLsb: {
+        // An explicit nonzero 64-bit mask has an exact first set bit.
+        // Do not assume that the first active lane in a runtime ballot is 0.
+        const auto mask=inst->Arg(0);
+        if (!Shader::Tlou2::Enabled() || !mask.IsImmediate() ||
+            mask.Type()!=IR::Type::U64 || !mask.U64()) return false;
+        p.insert(p.end(),{OpImm,u32(std::countr_zero(mask.U64()))});
+        return true;
+    }
     case IR::Opcode::INotEqual64: {
         // Only ballot(predicate) != 0 is reducible to a uniform predicate.
         const auto lhs = inst->Arg(0), rhs = inst->Arg(1);
@@ -1291,14 +1344,41 @@ static bool ComputeOffset(SrtProgram& p, PassInfo& pass_info, const IR::Value& o
     }
     case IR::Opcode::UMin32: return EmitComputeOffsetOp(p, pass_info, inst, OpUMin, 2);
     case IR::Opcode::UMax32: return EmitComputeOffsetOp(p, pass_info, inst, OpUMax, 2);
+    case IR::Opcode::ShiftRightArithmetic32:
+        return Tlou2::Enabled() && EmitComputeOffsetOp(p, pass_info, inst, OpArithmeticShift, 2);
+    case IR::Opcode::LogicalXor:
+        return Tlou2::Enabled() && EmitComputeOffsetOp(p, pass_info, inst, OpLogicalXor, 2);
+    case IR::Opcode::BitFieldSExtract:
+        return Tlou2::Enabled() && EmitComputeOffsetOp(p, pass_info, inst, OpBitFieldExactS, 3);
     case IR::Opcode::BitFieldUExtract:
-        return EmitComputeOffsetOp(p, pass_info, inst, OpBitFieldUExtract, 3);
+        return EmitComputeOffsetOp(p, pass_info, inst,
+            Tlou2::Enabled() ? OpBitFieldExactU : OpBitFieldUExtract, 3);
     default:
         ++pass_info.opBlocked;
         LOG_ERROR(Render_Recompiler, "Unexpected instruction for offset computation, {}",
                   magic_enum::enum_name(inst->GetOpcode()));
         return false;
     }
+}
+
+// Shared by adjacent and computed pointer walks. Snapshot ordinary scalar
+// data only, retaining the actual GPU index and sparse stride in metadata.
+static bool SnapshotBoundedScalar(IR::Inst* read, IR::Value index, PassInfo& pass_info,
+                                  SrtProgram& p, SrtProgress& progress) {
+    if (!Tlou2::Enabled() || read->GetOpcode()!=IR::Opcode::ReadConst ||
+        pass_info.non_scalar_reads.contains(read)) return false;
+    const auto range=Tlou2::BoundScalarTable(index);
+    if (!range) return false;
+    const u32 count=(range->last-range->first)/range->stride+1;
+    if (u32(pass_info.dst_off_dw)+count>=65535 ||
+        pass_info.dst_off_dw+count>16384) return false;
+    const u32 first_slot=pass_info.dst_off_dw;
+    for (u32 i=0;i<count;++i)
+        p.insert(p.end(),{OpCopyImm,range->first+i*range->stride,pass_info.dst_off_dw++});
+    SetFlatbufOffset(read,first_slot);
+    pass_info.scalar_tables.push_back({first_slot,range->first,count,range->stride});
+    ++progress.indexed;
+    return true;
 }
 
 static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& pass_info,
@@ -1330,6 +1410,7 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
         } else {
             SrtProgram offset;
             if (!ComputeOffset(offset, pass_info, src_off_dw)) {
+                if (SnapshotBoundedScalar(use,src_off_dw,pass_info,p,progress)) continue;
                 ++progress.missed;
                 continue;
             }
@@ -1351,8 +1432,50 @@ static void VisitPointer(const IR::Value& off_dw, IR::Inst* subtree, PassInfo& p
     }
 }
 
+// Emit a read from the exact low/high expressions, not from an assumed
+// adjacent 64-bit load. Both halves and the offset must be walker-computable.
+static bool VisitComputedPointer(IR::Inst* read, PassInfo& pass_info,
+                                 SrtProgram& program, SrtProgress& progress) {
+    if (GetFlatbufOffset(read)) return true;
+    const auto* base=read->Arg(0).TryInst();
+    if (!base || base->NumArgs()<2 ||
+        (base->GetOpcode()!=IR::Opcode::CompositeConstructU32x2 &&
+         base->GetOpcode()!=IR::Opcode::CompositeConstructU32x4)) return false;
+    SrtProgram words, offset;
+    if (!EmitOperand(words,pass_info,base->Arg(0)) ||
+        !EmitOperand(words,pass_info,base->Arg(1))) return false;
+    const auto index=read->Arg(1);
+    const bool cpu_index=index.IsImmediate() || ComputeOffset(offset,pass_info,index);
+    if (pass_info.dst_off_dw >= 16384) return false;
+    const size_t start=program.size();
+    program.insert(program.end(),words.begin(),words.end());
+    program.push_back(OpPushComputed);
+    if (!cpu_index) {
+        // The two pointer words can be CPU-uniform even if the index is
+        // selected in a GPU loop. The previous computed path rejected
+        // this entire class, unlike the adjacent path.
+        if (!SnapshotBoundedScalar(read,index,pass_info,program,progress)) {
+            program.resize(start);
+            return false;
+        }
+        program.push_back(OpPop);
+        return true;
+    }
+    if (index.IsImmediate()) program.insert(program.end(),{OpCopyImm,index.U32()});
+    else {
+        program.insert(program.end(),offset.begin(),offset.end());
+        program.push_back(OpCopyDyn);
+    }
+    program.push_back(pass_info.dst_off_dw);
+    SetFlatbufOffset(read,pass_info.dst_off_dw++);
+    ++progress.indexed;
+    if (pass_info.GetUsesAsPointer(read)) VisitPointer(index,read,pass_info,program,progress);
+    program.push_back(OpPop);
+    return true;
+}
+
 static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
-    if (pass_info.srt_roots.empty()) {
+    if (pass_info.srt_roots.empty() && pass_info.computed_pointer_reads.empty()) {
         return;
     }
     SrtProgram program{SrtMagic};
@@ -1370,6 +1493,8 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
         for (const auto& [sgpr_base, root] : pass_info.srt_roots) {
             VisitPointer(IR::Value(static_cast<u32>(sgpr_base)), root, pass_info, program, progress);
         }
+        for (auto* read:pass_info.computed_pointer_reads)
+            if (!VisitComputedPointer(read,pass_info,program,progress)) ++progress.missed;
         if (!progress.missed || before == pass_info.dst_off_dw || retries == 8) break;
         ++retries;
     }
@@ -1384,6 +1509,7 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
     info.srt_info.walker_func = RegisterWalkerCode(reinterpret_cast<const u8*>(program.data()), size);
     info.srt_info.walker_func_size = size;
     info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
+    info.scalar_tables = std::move(pass_info.scalar_tables);
 }
 
 #endif
@@ -1407,7 +1533,8 @@ void SimplifyReadConstAddressAdd(IR::Inst& inst) {
     if (inst.GetOpcode() != IR::Opcode::ReadConst) {
         return;
     }
-    IR::Inst* addr = inst.Arg(0).Inst();
+    IR::Inst* addr = inst.Arg(0).TryInst();
+    if (!addr || addr->GetOpcode()!=IR::Opcode::CompositeConstructU32x2) return;
     IR::Inst* hi = addr->Arg(1).TryInst();
     IR::Inst* lo = addr->Arg(0).TryInst();
     if (!hi || !lo) {
@@ -1440,6 +1567,24 @@ void SimplifyReadConstAddressAdd(IR::Inst& inst) {
         return;
     }
 
+    if (Tlou2::Enabled()) {
+        // The high word must contain exactly the carry of this low-word
+        // addition, not an arbitrary select. The shift must not round a
+        // byte address down or discard a carry from the combined offset.
+        const auto* carry=sel->Arg(0).TryInst();
+        if (!carry || carry->GetOpcode()!=IR::Opcode::ULessThan32 ||
+            carry->Arg(0)!=IR::Value{lo} ||
+            (carry->Arg(1)!=base && carry->Arg(1)!=add_offset) ||
+            !IsReadConstSource(hi->Arg(0))) return;
+        const auto bytes=Tlou2::BoundScalarTable(add_offset,1u<<30);
+        if (!bytes || (bytes->first&3u) ||
+            (bytes->first!=bytes->last && (bytes->stride&3u))) return;
+        for (const auto& [user,operand]:addr->Uses()) {
+            if (user->GetOpcode()!=IR::Opcode::ReadConst || operand!=0) return;
+            const auto index=Tlou2::BoundScalarTable(user->Arg(1),1u<<30);
+            if (!index || u64(index->last)+(bytes->last>>2)>0x3fffffffu) return;
+        }
+    }
     addr->SetArg(0, base);
     addr->SetArg(1, hi->Arg(0));
     for (auto [user, operand] : addr->Uses()) {
@@ -1460,18 +1605,57 @@ void SimplifyReadConstAddressAdd(IR::Inst& inst) {
 
 } // Anonymous namespace
 
-void FlattenExtendedUserdataPass(IR::Program& program) {
-    if (Shader::Tlou2::Enabled()) {
-        for (auto* block : program.blocks)
-            for (auto& op : *block)
-                if (op.GetOpcode()==IR::Opcode::ReadConst) SimplifyReadConstAddressAdd(op);
+static bool AdjacentPointerWords(IR::Value low, IR::Value high, PassInfo& info) {
+    const auto* a=low.TryInst();
+    const auto* b=high.TryInst();
+    if (!a || !b || a->GetOpcode()!=b->GetOpcode()) return false;
+    if (a->GetOpcode()==IR::Opcode::GetUserData)
+        return u32(a->Arg(0).ScalarReg())+1==u32(b->Arg(0).ScalarReg()) &&
+               u32(b->Arg(0).ScalarReg())<NUM_USER_DATA_REGS;
+    if (a->GetOpcode()!=IR::Opcode::ReadConst && a->GetOpcode()!=IR::Opcode::ReadConstBuffer)
+        return false;
+    const auto equal=[&](IR::Value x, IR::Value y) {
+        return x==y || info.gvn_table.GetValueNumber(x)==info.gvn_table.GetValueNumber(y);
+    };
+    if (!equal(a->Arg(0),b->Arg(0))) return false;
+    const auto x=a->Arg(1), y=b->Arg(1);
+    if (x.IsImmediate() && y.IsImmediate()) return x.U32()<0x3fffffffu && y.U32()==x.U32()+1;
+    // For dynamically calculated addresses the exact expression is safer
+    // (including carry/wrap); the computed walker can resolve both words.
+    return false;
+}
+
+void PrepareSrtOffsetReads(IR::Program& program) {
+    if (!Tlou2::Enabled()) return;
+    for (auto* block : program.blocks)
+        for (auto& op : *block)
+            if (op.GetOpcode()==IR::Opcode::ReadConst) SimplifyReadConstAddressAdd(op);
+    // Preserve indexed T#/S# expressions for table matching; perform IR
+    // replacements before discovery retains references to descriptor words.
+    std::unordered_set<const IR::Inst*> protected_reads;
+    std::vector<IR::Value> work;
+    for (auto* block:program.blocks)
+        for (auto& op:*block)
+            if (IsImageInstruction(op)) {
+                work.push_back(op.Arg(0));
+                if (op.GetOpcode()==IR::Opcode::ImageSampleRaw) work.push_back(op.Arg(1));
+            }
+    while (!work.empty()) {
+        auto value=work.back();work.pop_back();
+        const auto* def=value.TryInst();
+        if (!def || !protected_reads.insert(def).second) continue;
+        for (u32 i=0;i<def->NumArgs();++i) work.push_back(def->Arg(i));
     }
-    if (const auto count = Shader::Tlou2::SplitOffsetReads(program, IsAllowedOffsetInstruction)) {
+    if (const auto count=Tlou2::SplitOffsetReads(program,IsAllowedOffsetInstruction,&protected_reads)) {
         static std::atomic_uint reports{};
         if (reports.fetch_add(1)<48)
             std::fprintf(stderr,"TLOU2 SRT split hash=%016llx reads=%u\n",
-                         (unsigned long long)program.info.pgm_hash,count);
+                         static_cast<unsigned long long>(program.info.pgm_hash),count);
     }
+}
+
+void FlattenExtendedUserdataPass(IR::Program& program, const ResourceDiscoveryList& resources) {
+    program.info.scalar_tables.clear();
     auto& post_order = program.post_order_blocks;
     PassInfo pass_info;
 
@@ -1552,7 +1736,18 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
             continue;
         }
 
-        IR::Inst* base = inst->Arg(0).Inst();
+        IR::Inst* base = inst->Arg(0).TryInst();
+#ifndef ARCH_X86_64
+        if (Tlou2::Enabled()) {
+            if (!base || base->NumArgs()<2 ||
+                (base->GetOpcode()!=IR::Opcode::CompositeConstructU32x2 &&
+                 base->GetOpcode()!=IR::Opcode::CompositeConstructU32x4) ||
+                !AdjacentPointerWords(base->Arg(0),base->Arg(1),pass_info)) {
+                pass_info.computed_pointer_reads.push_back(inst);
+                continue;
+            }
+        }
+#endif
         if (auto* inst = base->Arg(0).TryInst();
             inst && inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
             continue;
@@ -1574,6 +1769,31 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
         }
     }
 
+    if (Tlou2::Enabled()) {
+        // Mark every read on a descriptor/pointer dependency chain. This
+        // traverses the full expression DAG, including cyclic phis, once.
+        // GVN maps duplicates to the same canonical read before allocation.
+        std::vector<IR::Value> work;
+        std::unordered_set<IR::Inst*> visited;
+        for (const auto& resource:resources) {
+            if (resource.user && resource.user->NumArgs()) work.push_back(resource.user->Arg(0));
+            for (const auto& sharp:resource.sharps)
+                for (u32 i=0;i<sharp.num_dwords;++i) work.push_back(sharp.dwords[i]);
+        }
+        for (auto* read:all_readconsts) {
+            work.push_back(read->Arg(0));
+            work.push_back(read->Arg(1));
+        }
+        while (!work.empty()) {
+            auto v=work.back(); work.pop_back();
+            auto* def=v.TryInst();
+            if (!def || !visited.insert(def).second) continue;
+            if (def->GetOpcode()==IR::Opcode::ReadConst ||
+                def->GetOpcode()==IR::Opcode::ReadConstBuffer)
+                pass_info.non_scalar_reads.insert(pass_info.DeduplicateInstruction(def));
+            for (u32 i=0;i<def->NumArgs();++i) work.push_back(def->Arg(i));
+        }
+    }
     GenerateSrtProgram(program.info, pass_info);
 
     // Assign offsets to duplicate readconsts

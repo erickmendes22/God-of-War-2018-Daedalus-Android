@@ -37,12 +37,17 @@ enum SrtOp : std::uint32_t {
     OpLogicalOr,
     OpHalfToFloat, OpFloatToHalf, OpSaturate,
     OpFloatToUnsigned, OpSLessThan32, OpSGreaterThan32, OpSLessThanEqual32, OpSGreaterThanEqual32,
+    // Portable-only exact low/high pointer words evaluated by the walker.
+    OpPushComputed,
+    OpBitFieldExactU, OpBitFieldExactS, OpArithmeticShift, OpLogicalXor,
 
 };
 // Evaluate typed SRT offsets on bit patterns, preserving NaNs in selects.
 inline bool EvaluateOffset(uint32_t op, uint32_t* values, uint32_t& count) {
     unsigned arity;
     switch (op) {
+    case OpBitFieldExactU: case OpBitFieldExactS: arity = 3; break;
+    case OpArithmeticShift: case OpLogicalXor: arity = 2; break;
     case OpFloatToUnsigned: case OpHalfToFloat: case OpFloatToHalf: case OpSaturate:
     case OpFPFloor32: arity = 1; break;
     case OpFPTrunc32: arity = 1; break;
@@ -74,6 +79,24 @@ inline bool EvaluateOffset(uint32_t op, uint32_t* values, uint32_t& count) {
     const float b = arity >= 2 ? std::bit_cast<float>(v[1]) : 0.f;
     const float c = arity >= 3 ? std::bit_cast<float>(v[2]) : 0.f;
     switch (op) {
+    case OpBitFieldExactU: case OpBitFieldExactS: {
+        const uint32_t offset=v[1], requested=v[2];
+        // The IR can encode width 32 (S_BFE has a 7-bit count).
+        // Do not turn that width into zero using the host shift mask.
+        const uint32_t width=offset<32 ? (requested<32-offset?requested:32-offset) : 0;
+        if (!width) { v[0]=0; break; }
+        const uint32_t shifted=v[0]>>offset;
+        const uint32_t mask=width==32?UINT32_MAX:((1u<<width)-1);
+        uint32_t field=shifted&mask;
+        if (op==OpBitFieldExactS && width<32 && (field&(1u<<(width-1))))
+            field|=~mask;
+        v[0]=field;
+        break;
+    }
+    case OpArithmeticShift:
+        v[0]=uint32_t(std::bit_cast<int32_t>(v[0])>>(v[1]&31));
+        break;
+    case OpLogicalXor: v[0]=bool(v[0])!=bool(v[1]); break;
     case OpFloatToUnsigned:
         v[0] = !(a>0.f) ? 0u : a>=4294967296.f ? 0xffffffffu : uint32_t(a);
         break;
@@ -119,6 +142,16 @@ inline bool EvaluateOffset(uint32_t op, uint32_t* values, uint32_t& count) {
 
 constexpr std::uint32_t OpZeroed = 0x80000000u, SrtMagic = 0x42545253u;
 constexpr std::uint32_t MaxDepth = 64, MaxValues = 32;
+constexpr std::uint64_t GuestPointer(std::uint32_t low, std::uint32_t high) {
+    return (std::uint64_t(high & 0xffu) << 32) | low;
+}
+inline bool PopComputedPointer(std::uint32_t* values, std::uint32_t& count,
+                               std::uint64_t& address) {
+    if (count < 2) return false;
+    const auto high = values[--count], low = values[--count];
+    address = GuestPointer(low, high);
+    return true;
+}
 
 // SPIR-V FindILsb returns -1 when no bit is set, unlike CLZ(0).
 constexpr std::uint32_t FindLowestBit(std::uint32_t value) {

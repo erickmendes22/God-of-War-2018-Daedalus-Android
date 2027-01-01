@@ -59,6 +59,23 @@ Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
 
 Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     const u32 flatbuf_off_dw = inst->Flags<u32>();
+    if (const auto* table=ctx.info.FindScalarTable(flatbuf_off_dw)) {
+        // The R51 ELF performs a guarded table lookup rather than using
+        // the first snapped scalar for every invocation.
+        const Id relative=ctx.OpISub(ctx.U32[1],offset,ctx.ConstU32(table->first));
+        Id index_in_table=relative;
+        Id aligned=ctx.OpIEqual(ctx.U1[1],ctx.u32_zero_value,ctx.u32_zero_value);
+        if (table->stride!=1) {
+            const Id stride=ctx.ConstU32(table->stride);
+            aligned=ctx.OpIEqual(ctx.U1[1],ctx.OpUMod(ctx.U32[1],relative,stride),ctx.u32_zero_value);
+            index_in_table=ctx.OpUDiv(ctx.U32[1],relative,stride);
+        }
+        const Id valid=ctx.OpLogicalAnd(ctx.U1[1],aligned,
+            ctx.OpULessThan(ctx.U1[1],index_in_table,ctx.ConstU32(table->count)));
+        const Id safe=ctx.OpSelect(ctx.U32[1],valid,index_in_table,ctx.u32_zero_value);
+        const Id index=ctx.OpIAdd(ctx.U32[1],ctx.ConstU32(table->slot),safe);
+        return ctx.OpSelect(ctx.U32[1],valid,ctx.EmitFlatbufferLoad(index),ctx.u32_zero_value);
+    }
     if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
         return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
     }

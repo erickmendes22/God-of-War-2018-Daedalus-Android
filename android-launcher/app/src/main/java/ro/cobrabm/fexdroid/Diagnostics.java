@@ -41,7 +41,7 @@ public final class Diagnostics {
         String version="unknown";
         try { version=c.getPackageManager().getPackageInfo(c.getPackageName(),0).versionName; }
         catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
-        record(c,"TLOU2 R45 · "+version+"  Android "+Build.VERSION.SDK_INT+" "+Build.MANUFACTURER+" "+Build.MODEL);
+        record(c,"TLOU2 R48 · "+version+"  Android "+Build.VERSION.SDK_INT+" "+Build.MANUFACTURER+" "+Build.MODEL);
         try {
             File old=new File(c.getFilesDir(),"gow3port/logs/android-game.log");
             File saved=new File(directory(c),"first-build.log");

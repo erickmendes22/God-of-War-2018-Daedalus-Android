@@ -5,6 +5,7 @@
 #include "core/emulator_settings.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/tlou2_gpu.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 
 namespace Shader::Optimization {
@@ -179,10 +180,24 @@ void Visit(Info& info, const IR::Inst& inst) {
 
 void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
     Info& info = program.info;
+    // This pass runs AFTER resource patching and final DCE. Unlike the
+    // flattening counters, these are reads that will actually reach SPIR-V.
+    u32 unresolved_immediate=0, unresolved_dynamic=0;
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             Visit(info, inst);
+            if (inst.GetOpcode() == IR::Opcode::ReadConst && inst.Flags<u32>() == 0) {
+                if (inst.Arg(1).IsImmediate()) ++unresolved_immediate;
+                else ++unresolved_dynamic;
+            }
         }
+    }
+    info.live_srt_unresolved = unresolved_immediate + unresolved_dynamic;
+    if (Tlou2::Enabled() && (unresolved_immediate || unresolved_dynamic)) {
+        std::fprintf(stderr,
+            "TLOU2 live SRT hash=%016llx immediate=%u dynamic=%u dma=%d\n",
+            static_cast<unsigned long long>(info.pgm_hash), unresolved_immediate,
+            unresolved_dynamic, int(EmulatorSettings.IsDirectMemoryAccessEnabled()));
     }
 
     if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {

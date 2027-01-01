@@ -1,0 +1,27 @@
+diff --git a/src/freedreno/ir3/ir3_nir_lower_tex_prefetch.c b/src/freedreno/ir3/ir3_nir_lower_tex_prefetch.c
+index 169865e9..818444d2 100644
+--- a/src/freedreno/ir3/ir3_nir_lower_tex_prefetch.c
++++ b/src/freedreno/ir3/ir3_nir_lower_tex_prefetch.c
+@@ -126,7 +126,8 @@ ok_bindless_src(nir_tex_instr *tex, nir_tex_src_type type)
+    /* TODO from SP_FS_BINDLESS_PREFETCH[n] it looks like this limit should
+     * be 1<<8 ?
+     */
+-   return nir_src_is_const(bindless->src[0]) &&
++   return (nir_intrinsic_access(bindless) & ACCESS_CAN_SPECULATE) &&
++          nir_src_is_const(bindless->src[0]) &&
+           (nir_src_as_uint(bindless->src[0]) < (1 << 16));
+ }
+
+@@ -145,7 +146,11 @@ ok_tex_samp(nir_tex_instr *tex)
+
+       assert(has_src(tex, nir_tex_src_sampler_handle));
+
+-      return ok_bindless_src(tex, nir_tex_src_texture_handle) &&
++      /* FS prefetch occurs before the shader runs. A constant numeric
++       * descriptor index alone does not prove that a variable-count or
++       * partially-bound SRT slot is valid. Preserve the proof from Turnip. */
++      return tex->can_speculate &&
++             ok_bindless_src(tex, nir_tex_src_texture_handle) &&
+              ok_bindless_src(tex, nir_tex_src_sampler_handle);
+    } else {
+       assert(!has_src(tex, nir_tex_src_texture_offset));

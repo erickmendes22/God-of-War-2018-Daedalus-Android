@@ -1,0 +1,49 @@
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index a8d73dbb..d7734b85 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -1095,25 +1095,31 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
+           uint32_t read_only_input_attachments, bool dynamic_renderpass,
+           bool ref)
+ {
+-   bool descriptor_valid = true;
++   /* Speculation requires every resource to be valid, including independent
++    * dynamic sampler arrays. Do not overwrite the sampler result with the
++    * texture result, or reset it for the second QCOM texture/sampler pair. */
+    int sampler_src_idx = nir_tex_instr_src_index(tex, ref ? nir_tex_src_sampler_2_deref : nir_tex_src_sampler_deref);
+    if (sampler_src_idx >= 0) {
++      bool sampler_valid = false;
+       nir_deref_instr *deref = nir_src_as_deref(tex->src[sampler_src_idx].src);
+       nir_def *bindless = build_bindless(dev, b, deref, 1, shader, layout,
+                                          read_only_input_attachments,
+                                          dynamic_renderpass,
+-                                         &descriptor_valid);
++                                         &sampler_valid);
++      tex->can_speculate &= sampler_valid;
+       nir_src_rewrite(&tex->src[sampler_src_idx].src, bindless);
+       tex->src[sampler_src_idx].src_type = ref ? nir_tex_src_sampler_2_handle : nir_tex_src_sampler_handle;
+    }
+ 
+    int tex_src_idx = nir_tex_instr_src_index(tex, ref ? nir_tex_src_texture_2_deref : nir_tex_src_texture_deref);
+    if (tex_src_idx >= 0) {
++      bool texture_valid = false;
+       nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
+       nir_def *bindless = build_bindless(dev, b, deref, 0, shader, layout,
+                                          read_only_input_attachments,
+                                          dynamic_renderpass,
+-                                         &descriptor_valid);
++                                         &texture_valid);
++      tex->can_speculate &= texture_valid;
+       nir_src_rewrite(&tex->src[tex_src_idx].src, bindless);
+       tex->src[tex_src_idx].src_type = ref ? nir_tex_src_texture_2_handle : nir_tex_src_texture_handle;
+ 
+@@ -1127,9 +1133,6 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
+       lower_tex_texel_buffer_to_image(b, tex, tex_src_idx, dev, shader);
+    }
+ 
+-   if (!descriptor_valid)
+-      tex->can_speculate = false;
+-
+    return true;
+ }
+ 

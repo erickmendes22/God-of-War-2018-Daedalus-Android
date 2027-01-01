@@ -90,7 +90,8 @@ public:
                           bool fault = false);
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
-    void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
+    void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false,
+                    bool exact = false);
 
     /// Finds a buffer for the specified region.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
@@ -109,6 +110,14 @@ public:
 
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
+    // The tracker marks whole pages; SRT reads additionally need byte ownership.
+    [[nodiscard]] bool HasGpuResults(VAddr addr, size_t size) const {
+        bool overlap=false;
+        gpu_modified_ranges.ForEachInRange(addr,size,[&](VAddr first,VAddr last) {
+            overlap |= first<last;
+        });
+        return overlap;
+    }
     // Called only by the command processor. Check byte ownership as well
     // as the page bit, so an adjacent GPU write cannot claim a CPU label.
     [[nodiscard]] bool HasGpuLabel(VAddr addr) {

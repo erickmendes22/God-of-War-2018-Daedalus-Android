@@ -32,6 +32,7 @@
 #include "video_core/multi_level_page_table.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
+#include "video_core/texture_cache/tlou2_partial_fill.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
 #include "video_core/texture_cache/tile_manager.h"
@@ -133,6 +134,16 @@ public:
 
     /// Marks an image as dirty if it exists at the provided address.
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
+
+    struct PartialZeroClear {
+        ImageId id;
+        u64 uid;
+        vk::Image backing;
+        std::vector<Tlou2::LayerClear> ranges;
+    };
+    std::vector<PartialZeroClear> PreparePartialZeroClear(VAddr address, u64 size);
+    void ApplyPartialZeroClear(const std::vector<PartialZeroClear>& clears);
+
 
     /// Evicts any images that overlap the unmapped range.
     void UnmapMemory(VAddr cpu_addr, size_t size);
@@ -384,6 +395,15 @@ public:
         // particle depth. Shared metadata may refer to just one array slice.
         if (expanded && it->second.layers==1) {
             it.value().clear_mask = 0;
+            // Linux 3f2e5e6 KeepDepth: an expanded Z mask means that
+            // the depth written by the preceding shader is already in
+            // memory. Preserve this across the next owner/UID change,
+            // rather than initializing a newly bound depth target as clear.
+            // Keep a geometry-qualified, short-lived marker, not an image UID.
+            auto kept = it.value();
+            kept.flip = CurrentFlip();
+            if (copied_metas.size() >= 512) copied_metas.clear();
+            copied_metas.insert_or_assign(address, kept);
             return 5;
         }
         it.value().clear_mask = -1;
