@@ -150,6 +150,7 @@ public final class GameActivity extends Activity {
                 return;
             }
             setDetail(fgRow,labels[index]);
+            if(performance!=null)performance.setFrameMultiplier(index+1);
             WindowManager.LayoutParams attrs=getWindow().getAttributes();
             attrs.preferredRefreshRate=index==0 && !needsRefreshHint()?0:zeroFgRefresh();
             getWindow().setAttributes(attrs);
@@ -365,6 +366,7 @@ public final class GameActivity extends Activity {
         screen.addView(controllerOverlay,frame(-1,-1,Gravity.CENTER));
 
         performance=new NordicHud(this);
+        performance.setFrameMultiplier(fgIndex()+1);
         screen.addView(performance,frame(-1,-1,Gravity.CENTER));
         handle=new View(this);
         GradientDrawable grip=new GradientDrawable(); grip.setColor(0x80c6ad76); grip.setCornerRadius(dp(4));

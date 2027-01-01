@@ -47,6 +47,23 @@ class Presentation256(unittest.TestCase):
                 self.assertEqual(0x3114ec in targets,shadow=='sun')
                 self.assertEqual(0x3114e2 in targets,shadow=='off')
 
+    def test_alternate_temporal_width(self):
+        width_sites = (0x4208cc, 0x420984, 0x423e4a, 0x4287ee)
+        correction_sites = set(width_sites) | {0xcb399c, 0x420914, 0x420919}
+        for res, (w, h) in g.MODES.items():
+            rows = {a:(old, new) for a, old, new in
+                    g.adapt256(g.plan('60', res, '0'), '0')}
+            for a in width_sites:
+                self.assertEqual(rows[a], (struct.pack('<I', 1920), struct.pack('<I', w)))
+            self.assertEqual(rows[0xcb399c], (struct.pack('<f',1920.),struct.pack('<f',float(w))))
+            self.assertEqual(struct.unpack('<I', rows[0x420914][1])[0], (w+7)//8)
+            self.assertEqual(struct.unpack('<I', rows[0x420919][1])[0], (w+15)//16)
+            # Native mode and original 1.35 patch catalog remain unaffected.
+            self.assertTrue(correction_sites.isdisjoint(
+                a for a, _, _ in g.plan('60',res,'0')))
+        self.assertTrue(correction_sites.isdisjoint(a for a, _, _ in
+            g.adapt256(g.plan('60','native','0'), '0')))
+
     def test_alternate_dual_validation(self):
         rows=list(g.adapt256(g.plan('120','720p','1','1','sun'),'0'))
         def image(start):

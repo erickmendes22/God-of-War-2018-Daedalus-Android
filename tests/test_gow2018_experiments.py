@@ -74,7 +74,7 @@ done
             section("setting() {", "unset GOW208_ZEROFG"),
             section('    identity="$identity-gow131', '    if [ -f "${base:-}/scripts/gow_r73.py"'),
             section("export GOW3_READBACK_LINEAR=", "export GOW2018_CONST1K="),
-            section("export GOW3_DIRECT_MEMORY_ACCESS=", "echo \"GOW259"),
+            section("export GOW3_DIRECT_MEMORY_ACCESS=", "echo \"GOW261"),
             'echo "$GOW3_READBACKS $GOW2018_ASYNC_FAULT $GOW3_DIRECT_MEMORY_ACCESS $GOW2018_LIGHT_MASK $GOW2018_HDR_PIPELINE $identity"'
         ])
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,9 +82,14 @@ done
             for action, p, a, d in itertools.product(("game", "precompile", "vulkan"), (0,1), (0,1), (0,1)):
                 cfg.write_text(f"gow259_precise={p}\ngow259_async={a}\ngow259_dma={d}\n")
                 actual = subprocess.check_output(["sh", "-c", script, "test", action, str(cfg)], text=True)
-                mode = (2 if p else a) if action == "game" else 0
-                dma = d if action != "vulkan" else 0
-                async_fault = a if action == "game" else 0
-                hdr = int(mode == 0)
-                identity = "base-gow131-ubo2" + ("-dma259" if dma else "")
-                self.assertEqual(actual.strip(), f"{mode} {async_fault} {dma} {hdr} {hdr} {identity}")
+                # Upgrades can retain old preferences. They must never change the
+                # selective readback path or select the separate DMA cache.
+                self.assertEqual(actual.strip(), "0 0 0 1 1 base-gow131-ubo2")
+
+    def test_removed_lighting_controls(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        ui = (root / "android-launcher/app/src/main/java/com/gow3/android/feature/mods/ModsScreen.kt").read_text()
+        script = (root / "tools/android/bionic/run-bionic.sh").read_text()
+        for key in ("gow259_precise", "gow259_async", "gow259_dma", "dma259"):
+            self.assertNotIn(key, ui)
+            self.assertNotIn(key, script)

@@ -33,29 +33,6 @@ internal fun GraphicsEffects(ini: Map<String, String>, save: (Map<String, String
     Text(tr("O HUD mostra o total apresentado, até 120 FPS. O ZeroFG requer Vulkan 1.3 e pode aumentar a latência.",
         "The HUD includes generated frames, up to 120 FPS. ZeroFG requires Vulkan 1.3 and may increase latency."),
         color = colors.textMuted)
-    Text(tr("Iluminação experimental · R259", "Experimental lighting · R259"),
-        color = colors.gold, fontWeight = FontWeight.Bold)
-    val precise = ini["gow259_precise"] == "1"
-    val asyncFaults = ini["gow259_async"] == "1"
-    val dma = ini["gow259_dma"] == "1"
-    Toggle(tr("Leitura precisa da GPU", "Precise GPU readback"), precise) {
-        save(mapOf("gow259_precise" to if (it) "1" else "0"))
-    }
-    Toggle(tr("Falhas de página assíncronas", "Asynchronous page faults"), asyncFaults) {
-        save(mapOf("gow259_async" to if (it) "1" else "0"))
-    }
-    Toggle(tr("DMA dos shaders", "Shader DMA"), dma) {
-        save(mapOf("gow259_dma" to if (it) "1" else "0"))
-    }
-    Text(when {
-        precise && asyncFaults -> tr("Leitura precisa e assíncrona", "Precise, asynchronous readback")
-        precise -> tr("Leitura precisa e síncrona", "Precise, synchronous readback")
-        asyncFaults -> tr("Leitura relaxada e assíncrona", "Relaxed, asynchronous readback")
-        else -> tr("Leitura seletiva original", "Original selective readback")
-    }, color = colors.textPrimary)
-    Text(tr("Reinicie o jogo após cada mudança. O DMA usa cache separado e pode reservar mais 520 MiB de RAM. Desligue as três opções para voltar ao padrão.",
-        "Restart the game after each change. DMA uses a separate cache and may reserve another 520 MiB of RAM. Turn all three options off to restore defaults."),
-        color = colors.textMuted)
     Text(tr("Qualidade dos modelos", "Model quality"), color = colors.gold, fontWeight = FontWeight.Bold)
     NordicOptions(listOf("0" to tr("Original", "Original"), "1" to tr("Média", "Medium"), "2" to tr("Baixa", "Low"), "3" to tr("Mínima", "Minimum")), (ini["gow2018_model_lod"] ?: "0")) {
         save(mapOf("gow2018_model_lod" to it))

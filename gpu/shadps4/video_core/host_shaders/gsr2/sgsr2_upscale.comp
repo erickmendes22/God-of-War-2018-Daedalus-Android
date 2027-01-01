@@ -49,6 +49,32 @@ layout(push_constant, std430) uniform Params {
     uint reset;
 } params;
 
+
+// Five bilinear samples approximate a cubic history filter without another pass.
+// Normalize the cross footprint so constant colors remain unchanged.
+// The steeper cubic reduces the repeated loss of texture contrast in motion.
+vec3 SharpHistory(vec2 uv) {
+    vec2 p = uv * vec2(params.displaySize) - 0.5;
+    vec2 f = fract(p);
+    vec2 f2 = f*f, f3 = f2*f;
+    vec2 w0 = -0.95*f + 1.9*f2 - 0.95*f3;
+    vec2 w1 = 1.0 + (0.95-3.0)*f2 + (2.0-0.95)*f3;
+    vec2 w2 = 0.95*f + (3.0-2.0*0.95)*f2 + (0.95-2.0)*f3;
+    vec2 w3 = -0.95*f2 + 0.95*f3;
+    vec2 w12 = w1+w2;
+    vec2 center = (floor(p)+0.5+w2/w12)*params.displaySizeRcp;
+    vec2 left = (floor(p)-0.5)*params.displaySizeRcp;
+    vec2 right = (floor(p)+2.5)*params.displaySizeRcp;
+    float wc=w12.x*w12.y;
+    vec4 weights=vec4(w0.x*w12.y,w3.x*w12.y,w12.x*w0.y,w12.x*w3.y);
+    vec3 value=wc*textureLod(PrevHistoryOutput,center,0.0).xyz;
+    value += weights.x*textureLod(PrevHistoryOutput,vec2(left.x,center.y),0.0).xyz;
+    value += weights.y*textureLod(PrevHistoryOutput,vec2(right.x,center.y),0.0).xyz;
+    value += weights.z*textureLod(PrevHistoryOutput,vec2(center.x,left.y),0.0).xyz;
+    value += weights.w*textureLod(PrevHistoryOutput,vec2(center.x,right.y),0.0).xyz;
+    return value / max(wc+dot(weights,vec4(1.0)),0.01);
+}
+
 void main()
 {
     if (any(greaterThanEqual(gl_GlobalInvocationID.xy, params.displaySize))) return;
@@ -84,7 +110,9 @@ void main()
     }
     vec3 HistoryColor = History.xyz;
     float Historyw = History.w;
-    float Wfactor = clamp(abs(Historyw), 0.0, 1.0);
+    // History alpha now carries confidence age, not the legacy Wfactor.
+    // Previously that factor remained zero after a history reset.
+    const float Wfactor = 0.0;
 
     /////upsample and compute box
     vec4 Upsampledcw = vec4(0.0);
@@ -121,6 +149,7 @@ void main()
     // when normalizing both moments. xy are +X/+Y and zw are -X/-Y.
     vec4 axisWeight = exp(curvebias * (1.0 + vec4(2.0,2.0,-2.0,-2.0)
                                       * srcpos_srcOutputPos.xyxy));
+    float sumY = 0.0, sumYY = 0.0;
     vec3 rectboxmin;
     vec3 rectboxmax;
     {
@@ -133,6 +162,8 @@ void main()
         float boxweight = axisWeight.y;
         rectboxmin = samplecolor;
         rectboxmax = samplecolor;
+        sumY += samplecolor.x;
+        sumYY += samplecolor.x * samplecolor.x;
         vec3 wsample = samplecolor * boxweight;
         rectboxcenter += wsample;
         rectboxvar += (samplecolor * wsample);
@@ -148,6 +179,8 @@ void main()
         float boxweight = axisWeight.x;
         rectboxmin = min(rectboxmin, samplecolor);
         rectboxmax = max(rectboxmax, samplecolor);
+        sumY += samplecolor.x;
+        sumYY += samplecolor.x * samplecolor.x;
         vec3 wsample = samplecolor * boxweight;
         rectboxcenter += wsample;
         rectboxvar += (samplecolor * wsample);
@@ -163,6 +196,8 @@ void main()
         float boxweight = axisWeight.z;
         rectboxmin = min(rectboxmin, samplecolor);
         rectboxmax = max(rectboxmax, samplecolor);
+        sumY += samplecolor.x;
+        sumYY += samplecolor.x * samplecolor.x;
         vec3 wsample = samplecolor * boxweight;
         rectboxcenter += wsample;
         rectboxvar += (samplecolor * wsample);
@@ -178,6 +213,8 @@ void main()
         float boxweight = 1.0;
         rectboxmin = min(rectboxmin, samplecolor);
         rectboxmax = max(rectboxmax, samplecolor);
+        sumY += samplecolor.x;
+        sumYY += samplecolor.x * samplecolor.x;
         vec3 wsample = samplecolor * boxweight;
         rectboxcenter += wsample;
         rectboxvar += (samplecolor * wsample);
@@ -193,6 +230,8 @@ void main()
         float boxweight = axisWeight.w;
         rectboxmin = min(rectboxmin, samplecolor);
         rectboxmax = max(rectboxmax, samplecolor);
+        sumY += samplecolor.x;
+        sumYY += samplecolor.x * samplecolor.x;
         vec3 wsample = samplecolor * boxweight;
         rectboxcenter += wsample;
         rectboxvar += (samplecolor * wsample);
@@ -211,6 +250,8 @@ void main()
             float boxweight = axisWeight.x * axisWeight.y;
             rectboxmin = min(rectboxmin, samplecolor);
             rectboxmax = max(rectboxmax, samplecolor);
+            sumY += samplecolor.x;
+            sumYY += samplecolor.x * samplecolor.x;
             vec3 wsample = samplecolor * boxweight;
             rectboxcenter += wsample;
             rectboxvar += (samplecolor * wsample);
@@ -226,6 +267,8 @@ void main()
             float boxweight = axisWeight.z * axisWeight.y;
             rectboxmin = min(rectboxmin, samplecolor);
             rectboxmax = max(rectboxmax, samplecolor);
+            sumY += samplecolor.x;
+            sumYY += samplecolor.x * samplecolor.x;
             vec3 wsample = samplecolor * boxweight;
             rectboxcenter += wsample;
             rectboxvar += (samplecolor * wsample);
@@ -241,6 +284,8 @@ void main()
             float boxweight = axisWeight.x * axisWeight.w;
             rectboxmin = min(rectboxmin, samplecolor);
             rectboxmax = max(rectboxmax, samplecolor);
+            sumY += samplecolor.x;
+            sumYY += samplecolor.x * samplecolor.x;
             vec3 wsample = samplecolor * boxweight;
             rectboxcenter += wsample;
             rectboxvar += (samplecolor * wsample);
@@ -257,6 +302,8 @@ void main()
             float boxweight = axisWeight.z * axisWeight.w;
             rectboxmin = min(rectboxmin, samplecolor);
             rectboxmax = max(rectboxmax, samplecolor);
+            sumY += samplecolor.x;
+            sumYY += samplecolor.x * samplecolor.x;
             vec3 wsample = samplecolor * boxweight;
             rectboxcenter += wsample;
             rectboxvar += (samplecolor * wsample);
@@ -285,6 +332,7 @@ void main()
     vec3 sboxvar = rectboxvar * boxsize;
     vec3 boxmin = rectboxcenter - sboxvar;
     vec3 boxmax = rectboxcenter + sboxvar;
+    vec3 originalMin = rectboxmin, originalMax = rectboxmax;
     // Subpixel specular highlights can alternate between adjacent texels.
     // Reduce their temporal update only on flat, stationary surfaces. Keep
     // the current neighbourhood clamp and reject history as usual on cuts.
@@ -310,16 +358,56 @@ void main()
     HistoryColor = clampedcolor;
     basealpha = clipped ? min(basealpha, 0.1f) : basealpha;
 
+    // Project the center input sample to its actual jittered position in history.
+    // Correct the history with the measured residual instead of repeatedly
+    // blending it toward a spatially filtered estimate.
+    vec2 sourceHistoryUV = srcpos * params.renderSizeRcp + Motion;
+    // Reject isolated bright outliers without classifying textured highlights
+    // as glints. The other eight taps estimate the background variance.
+    float backgroundY = (sumY-originalMax.x) * 0.125;
+    float backgroundVar = max(0.0, (sumYY-originalMax.x*originalMax.x)*0.125-backgroundY*backgroundY);
+    bool protectedHighlight = stable > 0.5 && originalMax.x > 0.78 &&
+                              originalMax.x-backgroundY > 0.12 && backgroundVar < 0.0016;
+    bool sourceValid = !protectedHighlight && !discardHistory && all(greaterThanEqual(sourceHistoryUV, vec2(0.0))) &&
+                       all(lessThan(sourceHistoryUV, vec2(1.0)));
+    vec3 estimate = sourceValid ? textureLod(PrevHistoryOutput, sourceHistoryUV, 0.0).xyz : HistoryColor;
+    if (any(isnan(estimate)) || any(isinf(estimate))) sourceValid = false;
+    vec3 residual = sourceValid ? DecodeColor(topleft.y) - estimate : vec3(0.0);
+    float trust = exp(-2.0 * dot(srcpos_srcOutputPos, srcpos_srcOutputPos));
+    // Fade the update once enough different subpixel phases have accumulated.
+    // Moving history instead receives a stronger correction after cubic reprojection.
+    float age = clamp(Historyw, 0.0, 32.0);
+    float gainStatic = mix(0.9, 0.04, clamp(age/24.0, 0.0, 1.0));
+    float correction = trust * mix(gainStatic, 1.5, clamp(motion_viewport_len,0.0,1.0));
+    // Constrain reconstruction with the unweighted source neighborhood.
+    // A limited extension permits real between-sample extrema.
+    vec3 extent = min(vec3(0.18), 1.0 * (originalMax-originalMin));
+    vec3 lo = max(originalMin - extent, vec3(0.0,-0.5,-0.5));
+    vec3 hi = min(originalMax + extent, vec3(1.0,0.5,0.5));
+    vec3 prior = History.xyz;
+    if (sourceValid && motion_viewport_len > 0.01) prior = SharpHistory(PrevUV);
+    if (any(isnan(prior)) || any(isinf(prior))) {
+        sourceValid = false;
+        prior = History.xyz;
+    }
+    vec3 refined = clamp(prior + correction * residual, lo, hi);
     ////blend color
     float alphasum = max(EPSILON, basealpha + Upsampledcw.w);
     float alpha = clamp(Upsampledcw.w / alphasum + float(discardHistory), 0.0, 1.0);
     alpha *= 1.0 - 0.6 * glint * stable;
     // Bound the complete luma correction, including the blend, to the
     // same three steps. Avoid amplifying jitter when chroma alone clipped.
-    Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);
-    Upsampledcw.x += clamp(0.8 * (historyY - Upsampledcw.x), -margin, margin);
+    vec3 regular = mix(HistoryColor, Upsampledcw.xyz, alpha);
+    float spanYRaw = originalMax.x-originalMin.x;
+    // Large residuals indicate unreliable correspondence. Keep the original
+    // spatial/temporal path where depth or color rejects the reconstruction.
+    float compatible = 1.0-smoothstep(0.04+spanYRaw,0.18+spanYRaw,abs(residual.x));
+    float valid = float(sourceValid) * (1.0-depthfactor) * compatible;
+    Upsampledcw.xyz = mix(regular, refined, valid);
+    Upsampledcw.x += clamp(0.8 * (1.0-valid) * (historyY - Upsampledcw.x), -margin, margin);
 
-    imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, Wfactor));
+    float nextAge = valid > 0.9 && depthfactor < 0.01 ? min(age + 1.0, 32.0) : 0.0;
+    imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, nextAge));
 
     ////ycocg to rgb
     float x_z = Upsampledcw.x - Upsampledcw.z;

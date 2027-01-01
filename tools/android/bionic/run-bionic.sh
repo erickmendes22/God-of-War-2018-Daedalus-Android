@@ -17,17 +17,6 @@ export GOW3_CONFIG="$base/gow3.ini"
 mkdir -p "$TMPDIR" "$HOME/.fex-emu" "$HOME/.cache/fex-emu" "$base/user" "$base/logs"
 [ -f "$GOW3_CONFIG" ] || cp "$base/gow3.default.ini" "$GOW3_CONFIG"
 setting() { sed -n "s/^$1=//p" "$GOW3_CONFIG" | tail -n 1; }
-# R259: read once before selecting the shader cache. Ignore legacy DMA keys.
-precise259=0
-async259=0
-dma259=0
-if [ "$action" = game ] || [ "$action" = precompile ]; then
-    if [ "$(setting gow259_dma)" = 1 ]; then dma259=1; fi
-    if [ "$action" = game ]; then
-        if [ "$(setting gow259_precise)" = 1 ]; then precise259=1; fi
-        if [ "$(setting gow259_async)" = 1 ]; then async259=1; fi
-    fi
-fi
 unset GOW208_ZEROFG
 if [ "$action" = game ]; then
     factor208=$(setting gow2018_zerofg)
@@ -245,7 +234,6 @@ if [ "$action" = game ] || [ "$action" = precompile ]; then
     fi
     # Viewport settings still drive rendering, never the persistent pipeline identity.
     identity="$identity-gow131-ubo${GOW3_UBO:-2}"
-    if [ "${dma259:-0}" = 1 ]; then identity="$identity-dma259"; fi
     if [ -f "${base:-}/scripts/gow_r73.py" ] && [ -x "${python:-}" ]; then
         key=$("$python" "$base/scripts/gow_r73.py" shared232 "$files/gpu-r106" "$identity" "${level:-0}") || exit 2
     else
@@ -301,12 +289,6 @@ export GOW2018_FILTER_ALPHA=1 GOW2018_FILTER_ADD=1
 export GOW2018_BATCH_BUFFERS=1
 export GOW3_READBACK_LINEAR=0 GOW3_READBACKS=0 GOW2018_ASYNC_FAULT=0 GOW2018_BALANCED=0
 export GOW2018_LIGHT_MASK=1 GOW2018_HDR_PIPELINE=1 GOW2018_PREFETCH=0
-# Async faults need a readback mode. Only the selective path uses the HDR queue.
-if [ "${precise259:-0}" = 1 ] || [ "${async259:-0}" = 1 ]; then
-    export GOW3_READBACKS=1 GOW2018_LIGHT_MASK=0 GOW2018_HDR_PIPELINE=0
-    if [ "${precise259:-0}" = 1 ]; then export GOW3_READBACKS=2; fi
-    export GOW2018_ASYNC_FAULT="${async259:-0}"
-fi
 export GOW2018_CONST1K=0 GOW2018_UPLOAD=0 GOW2018_BATCH4=0 GOW2018_LABELS=0 GOW2018_IB=0 GOW2018_URGENT=0
 if [ "$action" = game ] && [ "$GOW2018_BALANCED" = 0 ]; then
     export GOW2018_LABELS=1
@@ -350,11 +332,11 @@ export GOW2018_SHADER_TABLES=0
 echo "GOW2018 profile: turnip=$use_tu shaderTables=$GOW2018_SHADER_TABLES readbacks=$GOW3_READBACKS TU_DEBUG=${TU_DEBUG:-unset} orderedSplit=0"
 # Preserve the validated R42 path even when a stale DMA preference exists.
 unset GOW2018_SELECTIVE_VRS55 GOW2018_EXPAND56 GOW2018_MATERIAL_VRS
-export GOW3_DIRECT_MEMORY_ACCESS="${dma259:-0}" GOW2018_MATERIAL_VRS=0 GOW3_GPU_PROFILE=0
+export GOW3_DIRECT_MEMORY_ACCESS=0 GOW2018_MATERIAL_VRS=0 GOW3_GPU_PROFILE=0
 if [ "$action" = game ]; then
     if [ "$(setting gow2018_gpu_timing)" != 0 ]; then export GOW3_GPU_PROFILE=1; fi
 fi
-echo "GOW259 action=$action readback=$GOW3_READBACKS async=$GOW2018_ASYNC_FAULT dmaRequested=$GOW3_DIRECT_MEMORY_ACCESS cache=${key:-none}"
+echo "GOW261 action=$action readback=$GOW3_READBACKS async=$GOW2018_ASYNC_FAULT dmaRequested=$GOW3_DIRECT_MEMORY_ACCESS cache=${key:-none}"
 echo "GOW2018 GPU tracking: timing=$GOW3_GPU_PROFILE dma=$GOW3_DIRECT_MEMORY_ACCESS"
 export GOW3_COPY_GPU_BUFFERS=1
 unset GOW2018_SPV_DIR
@@ -424,7 +406,7 @@ if [ "$action" = game ] && [ "${level:-0}" = 0 ] && [ "${GOW170_DISABLE:-0}" != 
     esac
 fi
 unset GOW173_RECIPES
-if [ "${dma259:-0}" = 0 ] && [ "${level:-0}" = 0 ] && [ -n "${root106:-}" ] &&
+if [ "${level:-0}" = 0 ] && [ -n "${root106:-}" ] &&
    [ ! -e "$root106/runtime/cache/CUSA07408" ] && [ ! -d "$root106/r73" -o "$action" = precompile ]; then
     pack173="/storage/emulated/0/Download"
     if [ -f "$game/recipes173.zip" ] || [ -f "$pack173/CUSA07408 (1).zip" ] ||

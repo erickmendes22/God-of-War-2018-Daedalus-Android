@@ -45,6 +45,20 @@ ALT256 = 'cc535f306f087dfea9df09fb111ec79e38b0308cb5ac048e9cd374dc18c51c32'
 ALT_SCALES = {'1':(0xcb5e88,1.125),'2':(0xcb1c88,1.25),'3':(0xc86460,2.)}
 ALT_SURFACES = (0xe11650,0xe11670,0xe11690,0xe116b0)
 
+def temporal_width261(width):
+    # The 01.00 renderer specializes X for 1920 while Y is loaded from
+    # the active height. The 01.35 equivalent reads both dimensions and
+    # derives inverse size and ceil-divided compute grids from them.
+    # Keep the 01.00 branch conditions and original allocation capacities.
+    # Only change the dimensions exported to the post-processing shaders.
+    word = lambda n: struct.pack('<I', n)
+    for addr in (0x4208cc, 0x420984, 0x423e4a, 0x4287ee):
+        yield addr, word(1920), word(width)
+    yield 0xcb399c, struct.pack('<f', 1920.), struct.pack('<f', float(width))
+    yield 0x420914, word(240), word((width + 7) // 8)
+    yield 0x420919, word(120), word((width + 15) // 16)
+
+
 def lod256(level):
     # Two bounded loops share the same input registers and row stride.
     # Reuse their own space, return to their own test edx / jns. Keep the
@@ -95,6 +109,7 @@ def adapt256(writes,model):
             yield 0x133a88,bytes.fromhex('41bd8007000041bf38040000'),b'\x41\xbd'+w+b'\x41\xbf'+h
             for addr in (0x134001,0x1344e8,0x1363d9):
                 yield addr,old[:4],w
+            yield from temporal_width261(struct.unpack('<I', w)[0])
         elif at in (0xe664d,0xe6604,0xe665d,0xe6671,0xe6667,0xe667b,0xe66de):
             continue # consolidated r13d/r15d setup above
         elif at in (0x10097e0,0x1009800,0x1009820,0x1009840):
