@@ -23,6 +23,7 @@ struct ZeroFrameGenerator {
     VmaAllocation allocations[3]{};
     u64 ticks[6]{};
     u64 serial{}, start{}, generated{}, real_count{};
+    u64 planned{}, buffer_busy{}, context_busy{};
     unsigned slot{}, factor{1};
     bool failed{};
     unsigned phases{1}, panel_hz{120};
@@ -106,7 +107,8 @@ struct ZeroFrameGenerator {
 
     void Select(Scheduler& queue, unsigned requested) {
         if (requested < 1 || requested > 4 || requested == factor) return;
-        generated = real_count = 0;
+        generated = real_count = planned = buffer_busy = context_busy = 0;
+        timing = {};
         factor = requested;
         start = history.sequence = 0;
         if ((failed || factor == 1) && engine) {
@@ -119,7 +121,11 @@ struct ZeroFrameGenerator {
 
     unsigned Begin(Scheduler& queue, const Frame& frame, vk::Format format, bool real) {
         if (failed || factor == 1) return 1;
-        if (!real) { history.sequence = start = 0; return 1; }
+        if (!real) {
+            history.sequence = start = 0;
+            timing = {};
+            return 1;
+        }
         if (!host.SupportsZeroFG()) {
             failed=true;
             std::fprintf(stderr, "GOW208 ZeroFG unsupported Vulkan features, real frames only\n");
@@ -189,6 +195,7 @@ struct ZeroFrameGenerator {
             current.sequence = ++serial; // invalidate the engine's cached pair after a gap
             return 1;
         }
+        planned += phases - 1;
         return phases;
     }
 
@@ -206,7 +213,10 @@ struct ZeroFrameGenerator {
     }
 
     bool Generate(Scheduler& queue, unsigned phase) {
-        if (ticks[slot] && !queue.IsFree(ticks[slot])) return false;
+        if (ticks[slot] && !queue.IsFree(ticks[slot])) {
+            ++context_busy;
+            return false;
+        }
         VkCommandBuffer cmd = queue.CommandBuffer();
         Barrier(cmd, output.image, true);
         if (engine->Interpolate(cmd, slot, history, current, float(phase) / phases, output) !=

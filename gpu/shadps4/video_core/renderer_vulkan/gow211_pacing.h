@@ -26,7 +26,7 @@ struct FrameBudget211 {
 // never from wakeup time. Late wakeups cannot compound across the group.
 struct SmoothPresentation256 {
     using Ns = FrameBudget211::Ns;
-    Ns average{}, origin{}, step{};
+    Ns average{}, origin{}, step{}, credit{};
     unsigned sent{}, phases{1};
     void begin(Ns now, Ns elapsed, unsigned factor, unsigned hz, bool valid) {
         // Keep phase between full groups too. An early input can wait
@@ -37,17 +37,27 @@ struct SmoothPresentation256 {
         phases = 1;
         sent = 0;
         if (!valid || elapsed < Ns(1000000) || elapsed > Ns(100000000)) {
-            average = step = Ns::zero();
+            average = step = credit = Ns::zero();
             return;
         }
         const bool changed = !average.count() || elapsed > average*2 || elapsed*2 < average;
-        if (changed)
+        if (changed) {
             average = elapsed;
-        else
+            credit = Ns::zero();
+        } else {
             average += (elapsed - average)/10;
-        const auto budget = FrameBudget211::fit(average,factor,hz);
-        step = budget.interval;
-        phases = budget.count;
+        }
+        // Preserve fractional panel slots between real frames. At 68 FPS on
+        // 120 Hz, 1.76 slots/pair means some pairs receive one and some two,
+        // not one on every pair. Never carry work dropped by a busy queue.
+        hz = std::clamp(hz, 60u, 120u);
+        factor = std::clamp(factor, 1u, 4u);
+        const Ns period((1000000000LL + hz - 1) / hz);
+        const Ns entitlement = std::clamp(average, period, period * factor);
+        const Ns available = entitlement + credit;
+        phases = std::clamp<unsigned>(available / period, 1u, factor);
+        credit = available - period * phases;
+        step = std::clamp(average / phases, period, Ns(20000000));
         if (complete && !changed && phases > 1)
             origin = std::clamp(next, now, now + Ns(3000000));
     }

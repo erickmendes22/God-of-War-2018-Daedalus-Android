@@ -345,8 +345,8 @@ index 33583fc..bb8a531 100644
 +        swapchain.Interpolate208(real && !fg.failed);
 +        for (unsigned phase=1; phase<count; ++phase) {
 +            // Leave a buffer for the original even with a slow Android consumer.
-+            if (!swapchain.Spare208()) break;
-+            { std::scoped_lock lock{free_mutex}; if (free_queue.empty()) break; }
++            if (!swapchain.Spare208()) { ++fg.buffer_busy; break; }
++            // FG owns its output and a spare AHB, not an extra producer frame.
 +            if (!fg.Generate(q, phase)) break;
 +            const auto cmd = q.CommandBuffer();
 +            const auto target = swapchain.Image();
@@ -403,9 +403,9 @@ index 33583fc..bb8a531 100644
 +        if (real) {
 +            fg.Remember();
 +            if (++fg.real_count % 120 == 0) {
-+                std::fprintf(stderr,"GOW208 ZeroFG x%u real=120 generated=%llu failed=%d\n",
-+                             fg.factor,(unsigned long long)fg.generated,int(fg.failed));
-+                fg.generated = 0;
++                std::fprintf(stderr,"GOW208 ZeroFG x%u real=120 generated=%llu planned=%llu ahbBusy=%llu contextBusy=%llu failed=%d\n",
++                             fg.factor,(unsigned long long)fg.generated,(unsigned long long)fg.planned, (unsigned long long)fg.buffer_busy, (unsigned long long)fg.context_busy,int(fg.failed));
++                fg.generated = fg.planned = fg.buffer_busy = fg.context_busy = 0;
 +            }
 +        }
 +    }
@@ -980,7 +980,7 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h b/gpu/sha
 index c16fd00..0d0305c 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.h
-@@ -78,6 +78,18 @@ public:
+@@ -78,6 +78,28 @@ public:
      bool HasHDR() const { return false; }
      void SetHDR(bool) {}
      void UpdateVsync();
@@ -994,12 +994,22 @@ index c16fd00..0d0305c 100644
 +    void Interpolate208(bool on) {
 +        if (on != interpolate208) { interpolate208 = on; UpdateVsync(); }
 +    }
-+    bool Spare208() { return client.Connected() && !free_queue.empty(); }
++    bool Spare208() {
++        // AcquireNextImage polled releases earlier; the app may have returned more since.
++        Gow3Present::Release release;
++        while (client.Connected()) {
++            const int got = client.WaitRelease(release, 0);
++            if (got < 0) PeerGone();
++            if (got <= 0) break;
++            HandleRelease(release);
++        }
++        return client.Connected() && !free_queue.empty();
++    }
 +
      bool GetHDR() const { return false; }
 
      /// The layout and queue-family ownership the image has when handed to the app.
-@@ -111,6 +116,7 @@ private:
+@@ -111,6 +126,7 @@ private:
  private:
      const Instance& instance;
      const Frontend::WindowSDL& window;

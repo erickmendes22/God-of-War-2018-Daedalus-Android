@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,rgba16f) uniform writeonly image2D sourceCopy;
+layout(binding=1,rgba32f) uniform writeonly image2D motionLayer;
+layout(binding=7,rgba32f) uniform writeonly image2D nextOrigin;
+layout(binding=2) uniform sampler2D inputRGB;
+layout(binding=3) uniform sampler2D inputMotion;
+layout(binding=4) uniform sampler2D previousRGB;
+layout(binding=6) uniform sampler2D previousOrigin;
+layout(push_constant, std430) uniform Params {
+    vec4 sizes; // input/output sizes
+    vec4 transform; // jitter change in input pixels, motion index, capacity
+    vec4 observation; // current jitter in output pixels
+    vec4 config; // display pixel motion scale, reset kind, prior flag
+} p;
+vec2 Guest(vec2 uv) {
+    vec2 m=textureLod(inputMotion,uv,0).xy*p.config.xy;
+    if(any(isnan(m))||any(isinf(m)))return vec2(0);
+    return clamp(m,-p.sizes.zw,p.sizes.zw);
+}
+void main(){
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
+    if(all(lessThan(q,ivec2(p.sizes.xy))))imageStore(sourceCopy,q,texelFetch(inputRGB,q,0));
+    ivec2 ms=imageSize(motionLayer);
+    if(all(lessThan(q,ms))){
+        vec2 uv=(vec2(q)+0.5)/vec2(ms);
+        vec2 m=p.config.z==1.0?vec2(0):Guest(uv);
+        imageStore(motionLayer,q,vec4(m,0,1));
+    }
+    if(all(equal(q,ivec2(0)))){
+        vec2 delta=vec2(0);float maxMotion=0.0;
+        if(p.config.z!=1.0){
+            // Median of 9 representative vectors, robust on foreground motion.
+            float mx[9],my[9];int i=0;
+            for(int y=1;y<=3;y++)for(int x=1;x<=3;x++){
+                vec2 m=Guest(vec2(x,y)*0.25);mx[i]=m.x;my[i]=m.y;i++;maxMotion=max(maxMotion,length(m));
+            }
+            for(int a=1;a<9;a++)for(int b=a;b>0;b--){
+                if(mx[b]<mx[b-1]){float t=mx[b];mx[b]=mx[b-1];mx[b-1]=t;}
+                if(my[b]<my[b-1]){float t=my[b];my[b]=my[b-1];my[b-1]=t;}
+            }
+            delta=vec2(mx[4],my[4]);
+        }
+        vec2 old=p.config.z==0.0?texelFetch(previousOrigin,ivec2(0),0).xy:vec2(0);
+        vec2 now=old+delta;
+        imageStore(nextOrigin,ivec2(0),vec4(now,round(now)-round(old)));
+        imageStore(nextOrigin,ivec2(1,0),vec4(float(maxMotion<0.01),0,0,0));
+    }
+}

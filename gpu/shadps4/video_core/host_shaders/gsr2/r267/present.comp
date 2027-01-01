@@ -1,0 +1,98 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,rgba32f) uniform writeonly image2D destination;
+layout(binding=2) uniform sampler2D sourceA;
+layout(binding=3) uniform sampler2D sourceB;
+layout(binding=4) uniform sampler2D latticeMap;
+layout(binding=5) uniform sampler2D sampleMap;
+layout(binding=6) uniform sampler2D originImage;
+layout(push_constant, std430) uniform Params {
+    vec4 sizes; // low width,height, high width,height
+    vec4 transform; // sample origin offset, learning rate, reset
+    vec4 observation; // jitter in output pixels.xy
+    vec4 config; // motion scale.xy, reset kind, prior observation flag
+} p;
+
+vec2 ObservationOffset() {
+    return (int(p.config.w)&1)!=0 ? -texelFetch(originImage,ivec2(0),0).zw : vec2(0);
+}
+vec3 DecodeHistory(vec4 h) { return h.rgb + vec3(h.a); }
+vec4 EncodeHistory(vec3 rgb) {
+    rgb=clamp(rgb,0.0,1.0);
+    vec2 lo=unpackHalf2x16(packHalf2x16(rgb.rg));
+    float hi=unpackHalf2x16(packHalf2x16(vec2(rgb.b,0.0))).x;
+    vec3 rounded=vec3(lo,hi);
+    float delta=dot(rgb-rounded,vec3(.25,.5,.25));
+    return vec4(rounded,delta);
+}
+void SplineWeights(float f, out float w[8]) {
+    vec4 t=vec4(1.0,f,f*f,f*f*f);
+    float inv=1.0/dot(vec4(1,-0.015464328429,0.015464328429,-6.9388939039e-17),t);
+    w[0]=dot(vec4(1.6521197911e-18,-0.057713659401,0.099962990372,-0.042249330972),t)*inv;
+    w[1]=dot(vec4(1.1756428867e-18,0.21539030917,-0.37306695895,0.15767664977),t)*inv;
+    w[2]=dot(vec4(-1.38718264e-17,-0.80384757729,1.3923048454,-0.58845726812),t)*inv;
+    w[3]=dot(vec4(1,0.0,-2.1961524227,1.1961524227),t)*inv;
+    w[4]=dot(vec4(-1.6024689053e-17,0.80384757729,1.3923048454,-1.1961524227),t)*inv;
+    w[5]=dot(vec4(4.2938024908e-18,-0.21539030917,-0.37306695895,0.58845726812),t)*inv;
+    w[6]=dot(vec4(5.961407459e-21,0.057713659401,0.099962990372,-0.15767664977),t)*inv;
+    w[7]=dot(vec4(3.0828114867e-19,-0.015464328429,-0.026785002543,0.042249330972),t)*inv;
+}
+vec3 Resample(sampler2D s, vec2 coord) {
+    vec2 base=floor(coord);
+    float wx[8],wy[8];SplineWeights(fract(coord.x),wx);SplineWeights(fract(coord.y),wy);
+    float cx=wx[3]+wx[4],cy=wy[3]+wy[4];
+    float tx[7]=float[7](base.x-3.0,base.x-2.0,base.x-1.0,base.x+wx[4]/cx,base.x+2.0,base.x+3.0,base.x+4.0);
+    float ty[7]=float[7](base.y-3.0,base.y-2.0,base.y-1.0,base.y+wy[4]/cy,base.y+2.0,base.y+3.0,base.y+4.0);
+    float ax[7]=float[7](wx[0],wx[1],wx[2],cx,wx[5],wx[6],wx[7]);
+    float ay[7]=float[7](wy[0],wy[1],wy[2],cy,wy[5],wy[6],wy[7]);
+    vec2 inv=1.0/vec2(textureSize(s,0));
+    vec3 sum=vec3(0.0);
+    for(int y=0;y<7;y++)for(int x=0;x<7;x++)
+        sum+=ax[x]*ay[y]*DecodeHistory(textureLod(s,(vec2(tx[x],ty[y])+0.5)*inv,0.0));
+    return sum;
+}
+float Weight(float d) {
+    float a=abs(d);
+    int i=int(floor(a));
+    if(i>=4)return 0.0;
+    float f=fract(a);
+    vec4 t=vec4(1.0,f,f*f,f*f*f);
+    vec4 c;
+    if(i==0) c=vec4(1,0.0,-2.1961524227,1.1961524227);
+    else if(i==1) c=vec4(-1.38718264e-17,-0.80384757729,1.3923048454,-0.58845726812);
+    else if(i==2) c=vec4(1.1756428867e-18,0.21539030917,-0.37306695895,0.15767664977);
+    else if(i==3) c=vec4(1.6521197911e-18,-0.057713659401,0.099962990372,-0.042249330972);
+    else return 0.0;
+    return dot(c,t)/dot(vec4(1,-0.015464328429,0.015464328429,-6.9388939039e-17),t);
+}
+
+
+
+vec2 MapOffset(vec2 q) {
+    vec2 uv=clamp((q+0.5)/p.sizes.zw,vec2(0),vec2(1));
+    if((int(p.config.w)&2)==0)return textureLod(latticeMap,uv,0).xy;
+    ivec2 size=textureSize(latticeMap,0);vec2 x=uv*vec2(size)-0.5;
+    ivec2 a=ivec2(floor(x)),lo=clamp(a,ivec2(0),size-1),hi=clamp(a+1,ivec2(0),size-1);
+    vec2 f=fract(x);
+    return mix(mix(texelFetch(latticeMap,lo,0).xy,texelFetch(latticeMap,ivec2(hi.x,lo.y),0).xy,f.x),
+               mix(texelFetch(latticeMap,ivec2(lo.x,hi.y),0).xy,texelFetch(latticeMap,hi,0).xy,f.x),f.y);
+}
+vec2 ToLattice(vec2 q) {
+    return q+MapOffset(q)+ObservationOffset();
+}
+vec2 FromLattice(vec2 q) {
+    vec2 screen=q-ObservationOffset();
+    for(int i=0;i<7;i++) screen=q-ObservationOffset()-MapOffset(screen);
+    return screen;
+}
+
+void main(){
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(q,ivec2(p.sizes.zw))))return;
+    vec2 coord=vec2(q)+texelFetch(latticeMap,q,0).xy;
+    // Newly exposed regions must come from the current observation.
+    vec3 rgb=any(lessThan(coord,vec2(0)))||any(greaterThan(coord,p.sizes.zw-1.0))
+      ? textureLod(sourceB,(vec2(q)+0.5+p.observation.xy)/p.sizes.zw,0.0).rgb
+      : Resample(sourceA,coord);
+    imageStore(destination,q,vec4(clamp(rgb,0.0,1.0),1));
+}

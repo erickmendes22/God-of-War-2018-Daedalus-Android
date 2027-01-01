@@ -13,6 +13,7 @@ if (!storage) {
 const auto rd=vk::AccessFlagBits2::eShaderRead;
 const auto wr=vk::AccessFlagBits2::eShaderWrite;
 const auto compute=vk::PipelineStageFlagBits2::eComputeShader;
+#include "gow267_record.inc"
 auto sync=[&](u32 i,bool read,bool first) {
     auto b=transition109(vk::Image(g.image[i]),first?undefined:general,general,read?rd:wr);
     b.srcStageMask=b.dstStageMask=compute;

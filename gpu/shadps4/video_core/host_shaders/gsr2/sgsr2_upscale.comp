@@ -52,15 +52,15 @@ layout(push_constant, std430) uniform Params {
 
 // Five bilinear samples approximate a cubic history filter without another pass.
 // Normalize the cross footprint so constant colors remain unchanged.
-// The steeper cubic reduces the repeated loss of texture contrast in motion.
+// A bounded, moderate cubic reduces motion blur without the R262 ringing.
 vec3 SharpHistory(vec2 uv) {
     vec2 p = uv * vec2(params.displaySize) - 0.5;
     vec2 f = fract(p);
     vec2 f2 = f*f, f3 = f2*f;
-    vec2 w0 = -0.95*f + 1.9*f2 - 0.95*f3;
-    vec2 w1 = 1.0 + (0.95-3.0)*f2 + (2.0-0.95)*f3;
-    vec2 w2 = 0.95*f + (3.0-2.0*0.95)*f2 + (0.95-2.0)*f3;
-    vec2 w3 = -0.95*f2 + 0.95*f3;
+    vec2 w0 = -0.65*f + (2*0.65)*f2 - 0.65*f3;
+    vec2 w1 = 1.0 + (0.65-3.0)*f2 + (2.0-0.65)*f3;
+    vec2 w2 = 0.65*f + (3.0-2.0*0.65)*f2 + (0.65-2.0)*f3;
+    vec2 w3 = -0.65*f2 + 0.65*f3;
     vec2 w12 = w1+w2;
     vec2 center = (floor(p)+0.5+w2/w12)*params.displaySizeRcp;
     vec2 left = (floor(p)-0.5)*params.displaySizeRcp;
@@ -370,18 +370,24 @@ void main()
                               originalMax.x-backgroundY > 0.12 && backgroundVar < 0.0016;
     bool sourceValid = !protectedHighlight && !discardHistory && all(greaterThanEqual(sourceHistoryUV, vec2(0.0))) &&
                        all(lessThan(sourceHistoryUV, vec2(1.0)));
-    vec3 estimate = sourceValid ? textureLod(PrevHistoryOutput, sourceHistoryUV, 0.0).xyz : HistoryColor;
+    vec3 estimate = sourceValid ? SharpHistory(sourceHistoryUV) : HistoryColor;
     if (any(isnan(estimate)) || any(isinf(estimate))) sourceValid = false;
     vec3 residual = sourceValid ? DecodeColor(topleft.y) - estimate : vec3(0.0);
     float trust = exp(-2.0 * dot(srcpos_srcOutputPos, srcpos_srcOutputPos));
-    // Fade the update once enough different subpixel phases have accumulated.
-    // Moving history instead receives a stronger correction after cubic reprojection.
+    // Retain the subpixel reconstruction but settle sooner: the R262 feedback
+    // amplified fine-detail variation in real captures. Limit moving corrections
+    // so noisy velocity and alternating input phases cannot reinforce each other.
     float age = clamp(Historyw, 0.0, 32.0);
-    float gainStatic = mix(0.9, 0.04, clamp(age/24.0, 0.0, 1.0));
-    float correction = trust * mix(gainStatic, 1.5, clamp(motion_viewport_len,0.0,1.0));
+    float gainStatic = mix(1.0, 0.035, clamp(age/18.0, 0.0, 1.0));
+    // Reject disproportionate innovations on moving edges. Such innovations may
+    // originate from velocity errors rather than genuine texture detail.
+    float relativeResidual = abs(residual.x) / max(originalMax.x-originalMin.x, 0.035);
+    float motionGain = mix(0.95, 0.25, smoothstep(0.12, 0.65, relativeResidual));
+    float correction = trust * mix(gainStatic, motionGain, clamp(motion_viewport_len,0.0,1.0));
     // Constrain reconstruction with the unweighted source neighborhood.
     // A limited extension permits real between-sample extrema.
-    vec3 extent = min(vec3(0.18), 1.0 * (originalMax-originalMin));
+    float moving = clamp(motion_viewport_len, 0.0, 1.0);
+    vec3 extent = min(vec3(mix(0.16, 0.08, moving)), mix(0.8, 0.5, moving) * (originalMax-originalMin));
     vec3 lo = max(originalMin - extent, vec3(0.0,-0.5,-0.5));
     vec3 hi = min(originalMax + extent, vec3(1.0,0.5,0.5));
     vec3 prior = History.xyz;
@@ -401,7 +407,9 @@ void main()
     float spanYRaw = originalMax.x-originalMin.x;
     // Large residuals indicate unreliable correspondence. Keep the original
     // spatial/temporal path where depth or color rejects the reconstruction.
-    float compatible = 1.0-smoothstep(0.04+spanYRaw,0.18+spanYRaw,abs(residual.x));
+    float compatible = 1.0 - smoothstep(
+        mix(0.04 + spanYRaw, 0.025 + 0.50 * spanYRaw, moving),
+        mix(0.18 + spanYRaw, 0.10 + 0.85 * spanYRaw, moving), abs(residual.x));
     float valid = float(sourceValid) * (1.0-depthfactor) * compatible;
     Upsampledcw.xyz = mix(regular, refined, valid);
     Upsampledcw.x += clamp(0.8 * (1.0-valid) * (historyY - Upsampledcw.x), -margin, margin);
@@ -409,6 +417,18 @@ void main()
     float nextAge = valid > 0.9 && depthfactor < 0.01 ? min(age + 1.0, 32.0) : 0.0;
     imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, nextAge));
 
+    // Bounded presentation-only reconstruction. Its high-pass never
+    // feeds the next frame, so sharpening cannot accumulate over time.
+    if (valid > 0.0 && age > 2.0) {
+        vec2 d = params.displaySizeRcp * 0.5;
+        float low = 0.25 * (textureLod(PrevHistoryOutput, PrevUV + vec2(d.x,d.y),0.0).x
+                          + textureLod(PrevHistoryOutput, PrevUV + vec2(-d.x,d.y),0.0).x
+                          + textureLod(PrevHistoryOutput, PrevUV + vec2(d.x,-d.y),0.0).x
+                          + textureLod(PrevHistoryOutput, PrevUV - d,0.0).x);
+        float hp = clamp(prior.x-low, -0.12,0.12);
+        if (!isnan(hp) && !isinf(hp))
+            Upsampledcw.x = clamp(Upsampledcw.x + 0.32 * valid * (1.0-0.4*moving) * hp, lo.x, hi.x);
+    }
     ////ycocg to rgb
     float x_z = Upsampledcw.x - Upsampledcw.z;
     Upsampledcw.xyz = vec3(

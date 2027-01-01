@@ -215,6 +215,28 @@ private:
 
     bool direct112 = false;
     bool EnsureOutput112(u32 w, u32 h);
+    // R267 keeps luminance-compensated history in RGBA16F; maps and
+    // provisional presentation use FP32. No guest resource is cached here.
+    struct Gsr267 {
+        static constexpr u32 Ring = 72;
+        enum Image : u32 { History0, History1, Source0, Source1,
+            DisplayMap0, DisplayMap1, SampleMap0, SampleMap1,
+            Residual, Provisional, Correction, Origin0, Origin1, Motion, Anchor, Count };
+        enum Pass : u32 { Ingest, Compose, Transport, ResidualPass, Update,
+                          Present, Observe, Correct, PassCount };
+        std::array<VideoCore::UniqueImage,Count> image;
+        std::array<vk::UniqueImageView,Count> view;
+        std::array<vk::UniqueImageView,Ring> motionLayer;
+        std::array<vk::UniquePipeline,PassCount> pipe;
+        vk::UniqueSampler sampler, nearest;
+        vk::UniqueDescriptorSetLayout set;
+        vk::UniquePipelineLayout layout;
+        std::array<float,2> jitter{};
+        u32 phase{}, source{}, history{}, age{};
+        bool started{}, anchored{}, fp32Linear{};
+    };
+    std::unique_ptr<Gsr267> gsr267;
+    bool InitGsr267(u32 w,u32 h,u32 ow,u32 oh);
     struct Gsr129 {
         std::array<VideoCore::UniqueImage,4> image;
         std::array<vk::UniqueImageView,4> view;

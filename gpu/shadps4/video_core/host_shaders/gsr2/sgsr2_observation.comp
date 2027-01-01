@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// R267: projection-consistent detail residual, applied only to presentation.
+// The signed residual is in the input sampling lattice; jitter is not applied
+// twice and the corrected output never becomes temporal history.
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+#ifdef OBSERVATION_PRESENT
+layout(binding=0) uniform writeonly highp image2D destination;
+#else
+layout(binding=0,rgba16f) uniform writeonly highp image2D destination;
+#endif
+layout(binding=2) uniform highp sampler2D filteredImage;
+layout(binding=3) uniform highp sampler2D exactImage;
+#ifndef OBSERVATION_PRESENT
+layout(binding=4) uniform highp sampler2D latticeResidual;
+#endif
+layout(push_constant, std430) uniform Params {
+    uvec2 renderSize;
+    uvec2 displaySize;
+    vec2 renderSizeRcp;
+    vec2 displaySizeRcp;
+    vec2 jitterOffset;
+    vec2 toUV;
+    float cameraFovAngleHor;
+    uint reset;
+} p;
+
+#ifndef R267_TAPS
+#define R267_TAPS 6
+#endif
+#if R267_TAPS == 6
+// Six cardinal-spline weights, normalized after truncation. Merge the two
+// contiguous positive center taps using one hardware bilinear sample.
+void Weights(float f,out float w[6]) {
+    vec4 t=vec4(1.0,f,f*f,f*f*f);
+    float inv=1.0/dot(vec4(1.0,0.057713659401,-0.057713659401,0.0),t);
+    w[0]=dot(vec4(0,0.21539030917,-0.37306695895,0.15767664977),t)*inv;
+    w[1]=dot(vec4(0,-0.80384757729,1.3923048454,-0.58845726812),t)*inv;
+    w[2]=dot(vec4(1,0,-2.1961524227,1.1961524227),t)*inv;
+    w[3]=dot(vec4(0,0.80384757729,1.3923048454,-1.1961524227),t)*inv;
+    w[4]=dot(vec4(0,-0.21539030917,-0.37306695895,0.58845726812),t)*inv;
+    w[5]=dot(vec4(0,0.057713659401,0.099962990372,-0.15767664977),t)*inv;
+}
+vec3 Reconstruct(vec2 coord) {
+    vec2 b=floor(coord);
+    float wx[6],wy[6];Weights(fract(coord.x),wx);Weights(fract(coord.y),wy);
+    #ifndef OBSERVATION_PRESENT
+    if((p.reset & 0x40000000u)!=0u) {
+        vec3 direct=vec3(0);
+        ivec2 hi=textureSize(filteredImage,0)-1;
+        for(int y=0;y<6;y++)for(int x=0;x<6;x++)
+            direct+=wx[x]*wy[y]*texelFetch(filteredImage,clamp(ivec2(b)+ivec2(x-2,y-2),ivec2(0),hi),0).rgb;
+        return direct;
+    }
+#endif
+    float cx=wx[2]+wx[3],cy=wy[2]+wy[3];
+    float tx[5]=float[5](b.x-2,b.x-1,b.x+wx[3]/cx,b.x+2,b.x+3);
+    float ty[5]=float[5](b.y-2,b.y-1,b.y+wy[3]/cy,b.y+2,b.y+3);
+    float ax[5]=float[5](wx[0],wx[1],cx,wx[4],wx[5]);
+    float ay[5]=float[5](wy[0],wy[1],cy,wy[4],wy[5]);
+    vec2 inv=1.0/vec2(textureSize(filteredImage,0));
+    vec3 v=vec3(0);
+    for(int y=0;y<5;y++)for(int x=0;x<5;x++)
+        v+=ax[x]*ay[y]*textureLod(filteredImage,(vec2(tx[x],ty[y])+0.5)*inv,0.0).rgb;
+    return v;
+}
+#else
+// Four taps, nine bilinear samples. This is the low-cost alternative.
+vec3 Reconstruct(vec2 coord) {
+    vec2 b=floor(coord),f=fract(coord),f2=f*f,f3=f2*f;
+    vec2 w0=-0.75*f+1.5*f2-0.75*f3;
+    vec2 w1=1.0-2.25*f2+1.25*f3;
+    vec2 w2=0.75*f+1.5*f2-1.25*f3;
+    vec2 w3=-0.75*f2+0.75*f3;
+    vec2 c=w1+w2;
+    vec2 inv=1.0/vec2(textureSize(filteredImage,0));
+    float tx[3]=float[3](b.x-1,b.x+w2.x/c.x,b.x+2);
+    float ty[3]=float[3](b.y-1,b.y+w2.y/c.y,b.y+2);
+    float ax[3]=float[3](w0.x,c.x,w3.x);
+    float ay[3]=float[3](w0.y,c.y,w3.y);
+    vec3 v=vec3(0);
+    for(int y=0;y<3;y++)for(int x=0;x<3;x++)
+        v+=ax[x]*ay[y]*textureLod(filteredImage,(vec2(tx[x],ty[y])+0.5)*inv,0.0).rgb;
+    return v;
+}
+#endif
+#ifdef OBSERVATION_PRESENT
+// Quantize the three output channels jointly. Choose an adjacent code in
+// at most one channel when it is closer to the target luminance. This
+// removes sub-quantum brightness oscillation without dithering or feedback.
+vec3 QuantizeLuma(vec3 rgb) {
+    const vec3 luma=vec3(.25,.5,.25);
+    bool packedOutput=(p.reset & 0x80000000u)!=0u;
+    uvec3 code;
+    vec3 q;
+    if (packedOutput) {
+        code=uvec3(clamp(floor(rgb*1023.0+0.5),0.0,1023.0));
+        q=vec3(code)/1023.0;
+    } else {
+        code=uvec3(packHalf2x16(vec2(rgb.r,0.0))&0xffffu,
+                   packHalf2x16(vec2(rgb.g,0.0))&0xffffu,
+                   packHalf2x16(vec2(rgb.b,0.0))&0xffffu);
+        q=vec3(unpackHalf2x16(code.r).x,unpackHalf2x16(code.g).x,unpackHalf2x16(code.b).x);
+    }
+    float error=dot(rgb-q,luma),best=abs(error);
+    vec3 result=q;
+    uint maximum=packedOutput?1023u:0x3c00u;
+    for(int i=0;i<3;i++){
+        uint alt=error>0.0?min(code[i]+1u,maximum):code[i]-min(code[i],1u);
+        float value=packedOutput?float(alt)/1023.0:unpackHalf2x16(alt).x;
+        float difference=abs(error-(value-q[i])*luma[i]);
+        if(difference<best){best=difference;result=q;result[i]=value;}
+    }
+    return result;
+}
+#endif
+void main(){
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
+#ifdef OBSERVATION_PRESENT
+    if(any(greaterThanEqual(q,ivec2(p.displaySize))))return;
+    vec2 loc=(vec2(q)+0.5)*vec2(p.renderSize)*p.displaySizeRcp-0.5+p.jitterOffset;
+    vec3 observed=Reconstruct(loc);
+    vec3 base=texelFetch(exactImage,q,0).rgb;
+    if(any(isnan(observed))||any(isinf(observed)))observed=vec3(0);
+    imageStore(destination,q,vec4(QuantizeLuma(clamp(base+observed,0.0,1.0)),1.0));
+#else
+    if(any(greaterThanEqual(q,ivec2(p.renderSize))))return;
+    vec2 loc=(vec2(q)+0.5-p.jitterOffset)*vec2(p.displaySize)*p.renderSizeRcp-0.5;
+    vec3 prediction=Reconstruct(loc);
+    vec3 actual=texelFetch(exactImage,q,0).rgb;
+    vec3 residual=actual-prediction;
+    // Mature, well-observed lattice detail must not be replaced by a
+    // projection fit: that reintroduces jitter on genuine subpixel detail.
+    // Full correction is reserved for early observations/cuts. Later,
+    // use only a small local correction on substantial lattice innovations.
+    float age=float(p.reset & 255u);
+    float mature=smoothstep(2.0,18.0,age);
+    vec3 innovation=texelFetch(latticeResidual,q,0).rgb;
+    float local=0.025*smoothstep(0.08,0.25,abs(dot(innovation,vec3(.25,.5,.25))));
+    residual*=mix(1.0,local,mature);
+    if(any(isnan(residual))||any(isinf(residual)))residual=vec3(0);
+    imageStore(destination,q,vec4(residual,1.0));
+#endif
+}

@@ -8,6 +8,14 @@
 #include "gow2018_decode.h"
 #include "video_core/host_shaders/sgsr2_convert_comp.h"
 #include "video_core/host_shaders/sgsr2_upscale_comp.h"
+#include "video_core/host_shaders/gsr267_ingest_comp.h"
+#include "video_core/host_shaders/gsr267_compose_comp.h"
+#include "video_core/host_shaders/gsr267_transport_comp.h"
+#include "video_core/host_shaders/gsr267_residual_comp.h"
+#include "video_core/host_shaders/gsr267_update_comp.h"
+#include "video_core/host_shaders/gsr267_present_comp.h"
+#include "video_core/host_shaders/gsr267_observe_comp.h"
+#include "video_core/host_shaders/gsr267_correct_comp.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -441,6 +449,8 @@ bool TemporalUpscaler::EnsureOutput112(u32 ow, u32 oh) {
     return bool(output_image);
 }
 
+#include "gow267_gsr.inc"
+
 #include "gow129_gsr.inc"
 
 bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
@@ -495,6 +505,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     create_info.maxRenderSize = {w, h};
     create_info.maxOutputSize = {ow, oh};
     // FSR 4 has its own model context (vk_fsr4); the images below are shared.
+    gsr267.reset();
     gsr129.reset();
     if (gow_fsr && std::getenv("GOW2018_GSR2")) {
         gow_history.drop();

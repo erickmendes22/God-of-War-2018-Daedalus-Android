@@ -1,0 +1,83 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,rgba16f) uniform writeonly image2D destination;
+layout(binding=2) uniform sampler2D sourceA;
+layout(binding=3) uniform sampler2D sourceB;
+layout(binding=4) uniform sampler2D latticeMap;
+layout(binding=5) uniform sampler2D sampleMap;
+layout(binding=6) uniform sampler2D originImage;
+layout(push_constant, std430) uniform Params {
+    vec4 sizes; // low width,height, high width,height
+    vec4 transform; // sample origin offset, learning rate, reset
+    vec4 observation; // jitter in output pixels.xy
+    vec4 config; // motion scale.xy, reset kind, prior observation flag
+} p;
+
+
+
+vec2 ObservationOffset() {
+    return (int(p.config.w)&1)!=0 ? -texelFetch(originImage,ivec2(0),0).zw : vec2(0);
+}
+vec3 DecodeHistory(vec4 h) { return h.rgb + vec3(h.a); }
+vec4 EncodeHistory(vec3 rgb) {
+    rgb=clamp(rgb,0.0,1.0);
+    vec2 lo=unpackHalf2x16(packHalf2x16(rgb.rg));
+    float hi=unpackHalf2x16(packHalf2x16(vec2(rgb.b,0.0))).x;
+    vec3 rounded=vec3(lo,hi);
+    float delta=dot(rgb-rounded,vec3(.25,.5,.25));
+    return vec4(rounded,delta);
+}
+vec2 MapOffset(vec2 q) {
+    vec2 uv=clamp((q+0.5)/p.sizes.zw,vec2(0),vec2(1));
+    if((int(p.config.w)&2)==0)return textureLod(latticeMap,uv,0).xy;
+    ivec2 size=textureSize(latticeMap,0);vec2 x=uv*vec2(size)-0.5;
+    ivec2 a=ivec2(floor(x)),lo=clamp(a,ivec2(0),size-1),hi=clamp(a+1,ivec2(0),size-1);
+    vec2 f=fract(x);
+    return mix(mix(texelFetch(latticeMap,lo,0).xy,texelFetch(latticeMap,ivec2(hi.x,lo.y),0).xy,f.x),
+               mix(texelFetch(latticeMap,ivec2(lo.x,hi.y),0).xy,texelFetch(latticeMap,hi,0).xy,f.x),f.y);
+}
+vec2 ToLattice(vec2 q) {
+    return q+MapOffset(q)+ObservationOffset();
+}
+vec2 FromLattice(vec2 q) {
+    vec2 screen=q-ObservationOffset();
+    for(int i=0;i<7;i++) screen=q-ObservationOffset()-MapOffset(screen);
+    return screen;
+}
+
+void Weights(float f,out float w[6]) {
+    vec4 t=vec4(1.0,f,f*f,f*f*f);
+    float inv=1.0/dot(vec4(1.0,0.057713659401,-0.057713659401,0.0),t);
+    w[0]=dot(vec4(0,0.21539030917,-0.37306695895,0.15767664977),t)*inv;
+    w[1]=dot(vec4(0,-0.80384757729,1.3923048454,-0.58845726812),t)*inv;
+    w[2]=dot(vec4(1,0,-2.1961524227,1.1961524227),t)*inv;
+    w[3]=dot(vec4(0,0.80384757729,1.3923048454,-1.1961524227),t)*inv;
+    w[4]=dot(vec4(0,-0.21539030917,-0.37306695895,0.58845726812),t)*inv;
+    w[5]=dot(vec4(0,0.057713659401,0.099962990372,-0.15767664977),t)*inv;
+}
+vec3 Reconstruct(vec2 coord) {
+    vec2 b=floor(coord);
+    float wx[6],wy[6];Weights(fract(coord.x),wx);Weights(fract(coord.y),wy);
+    float cx=wx[2]+wx[3],cy=wy[2]+wy[3];
+    float tx[5]=float[5](b.x-2,b.x-1,b.x+wx[3]/cx,b.x+2,b.x+3);
+    float ty[5]=float[5](b.y-2,b.y-1,b.y+wy[3]/cy,b.y+2,b.y+3);
+    float ax[5]=float[5](wx[0],wx[1],cx,wx[4],wx[5]);
+    float ay[5]=float[5](wy[0],wy[1],cy,wy[4],wy[5]);
+    vec2 inv=1.0/vec2(textureSize(sourceB,0));
+    vec3 v=vec3(0);
+    for(int y=0;y<5;y++)for(int x=0;x<5;x++)
+        v+=ax[x]*ay[y]*textureLod(sourceB,(vec2(tx[x],ty[y])+0.5)*inv,0.0).rgb;
+    return v;
+}
+
+void main(){
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(q,ivec2(p.sizes.zw))))return;
+    ivec2 prev=q+ivec2(texelFetch(originImage,ivec2(0),0).zw);
+    vec3 col;
+    if(p.config.z==1.0||any(lessThan(prev,ivec2(0)))||any(greaterThanEqual(prev,ivec2(p.sizes.zw))))
+        col=Reconstruct((vec2(q)+0.5+p.observation.xy)*p.sizes.xy/p.sizes.zw-0.5);
+    else if(p.config.z==2.0)col=texelFetch(sourceA,prev,0).rgb;
+    else col=DecodeHistory(texelFetch(sourceA,prev,0));
+    imageStore(destination,q,EncodeHistory(col));
+}

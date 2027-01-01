@@ -1,0 +1,55 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,rgba32f) uniform writeonly image2D destination;
+layout(binding=3) uniform sampler2DArray motionField;
+layout(binding=4) uniform sampler2D anchorMap;
+layout(binding=6) uniform sampler2D originImage;
+layout(push_constant, std430) uniform Params {
+    vec4 sizes; // input/display sizes
+    vec4 transform; // lattice origin, frame index, ring capacity
+    vec4 observation; // jitter in display pixels, step count, input map flag
+    vec4 config; // motion scale.xy, reset kind, prior observation flag
+} p;
+vec2 MotionSample(vec2 uv,int layer) {
+    if((int(p.config.w)&2)==0)return textureLod(motionField,vec3(uv,float(layer)),0.0).xy;
+    ivec2 size=textureSize(motionField,0).xy;
+    vec2 x=uv*vec2(size)-0.5;ivec2 a=ivec2(floor(x));vec2 f=fract(x);
+    ivec2 lo=clamp(a,ivec2(0),size-1),hi=clamp(a+1,ivec2(0),size-1);
+    vec2 p00=texelFetch(motionField,ivec3(lo,layer),0).xy;
+    vec2 p10=texelFetch(motionField,ivec3(hi.x,lo.y,layer),0).xy;
+    vec2 p01=texelFetch(motionField,ivec3(lo.x,hi.y,layer),0).xy;
+    vec2 p11=texelFetch(motionField,ivec3(hi,layer),0).xy;
+    return mix(mix(p00,p10,f.x),mix(p01,p11,f.x),f.y);
+}
+vec2 AnchorSample(vec2 q) {
+    vec2 uv=clamp((q+0.5)/p.sizes.zw,vec2(0),vec2(1));
+    if((int(p.config.w)&2)==0)return textureLod(anchorMap,uv,0).xy;
+    ivec2 size=textureSize(anchorMap,0);vec2 x=uv*vec2(size)-0.5;
+    ivec2 a=ivec2(floor(x)),lo=clamp(a,ivec2(0),size-1),hi=clamp(a+1,ivec2(0),size-1);
+    vec2 f=fract(x);
+    return mix(mix(texelFetch(anchorMap,lo,0).xy,texelFetch(anchorMap,ivec2(hi.x,lo.y),0).xy,f.x),
+               mix(texelFetch(anchorMap,ivec2(lo.x,hi.y),0).xy,texelFetch(anchorMap,hi,0).xy,f.x),f.y);
+}
+void main(){
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=imageSize(destination);
+    if(any(greaterThanEqual(q,size)))return;
+    if(p.observation.w<0.0){
+        // Snapshot the previous display map in absolute anchor coordinates.
+        imageStore(destination,q,vec4(texelFetch(anchorMap,q,0).xy+
+            round(texelFetch(originImage,ivec2(0),0).xy),0,1));
+        return;
+    }
+    vec2 screen=(vec2(q)+0.5)*p.sizes.zw/vec2(size)-0.5;
+    if(p.observation.w>0.5)screen-=p.observation.xy;
+    vec2 prev=screen;
+    // Trace exactly at observation/display sample coordinates.
+    // No interpolated high-resolution coordinate map is required.
+    int capacity=int(p.transform.w);
+    for(int i=0;i<int(p.observation.z);i++){
+        int layer=(int(p.transform.z)-i+capacity)%capacity;
+        prev+=MotionSample(clamp((prev+0.5)/p.sizes.zw,vec2(0),vec2(1)),layer);
+    }
+    if((int(p.config.w)&1)!=0)prev+=AnchorSample(prev);
+    imageStore(destination,q,vec4(prev-screen-round(texelFetch(originImage,ivec2(0),0).xy),0,1));
+}
