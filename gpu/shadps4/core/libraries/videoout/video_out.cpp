@@ -11,6 +11,7 @@
 #include "core/libraries/videoout/video_out.h"
 #include "core/libraries/videoout/videoout_error.h"
 #include "core/platform.h"
+#include "shader_recompiler/tlou2_gpu.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -342,12 +343,29 @@ s32 PS4_SYSV_ABI sceVideoOutGetBufferLabelAddress(s32 handle, uintptr_t* label_a
     return 16;
 }
 
+void DispatchTaggedFlip(const FlipToken& token) {
+    auto* port = driver->GetPort(token.handle);
+    if (!port || !port->is_open || token.slot >= MaxDisplayBuffers ||
+        port->buffer_slots[token.slot].group_index < 0) {
+        std::fprintf(stderr,"TLOU2 invalid flip handle=%u slot=%u\n",token.handle,token.slot);
+        return;
+    }
+    if (!driver->SubmitFlip(port, token.slot, token.Argument(), true))
+        std::fprintf(stderr,"TLOU2 flip queue full slot=%u\n", token.slot);
+}
+
 s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, void** unk) {
     auto* port = driver->GetPort(handle);
     if (!port) {
         return ORBIS_VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
 
+    if (Shader::Tlou2::Enabled()) {
+        if (buf_id >= MaxDisplayBuffers || port->buffer_slots[buf_id].group_index < 0)
+            return ORBIS_VIDEO_OUT_ERROR_INVALID_INDEX;
+        // The packet contains its own request, so no unrelated IRQ can pop it.
+        return ORBIS_OK;
+    }
     Platform::IrqC::Instance()->RegisterOnce(
         Platform::InterruptId::GfxFlip, [=](Platform::InterruptId irq) {
             ASSERT_MSG(irq == Platform::InterruptId::GfxFlip, "An unexpected IRQ occured");

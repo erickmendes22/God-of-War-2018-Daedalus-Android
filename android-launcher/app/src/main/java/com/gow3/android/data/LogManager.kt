@@ -55,7 +55,7 @@ internal class LogManager(private val activity: Activity) {
     fun launchExport(onResult: (LogResult) -> Unit) {
         val dir = File(logsDir(), "gpu-capture")
         val token = runCatching { File(dir, "capture.pending").readText() }.getOrNull()
-        if (token.isNullOrBlank() || File(dir, "complete.txt").length() == 0L) {
+        if (token.isNullOrBlank() || File(dir, "passes.txt").length() == 0L) {
             openExport(null, onResult)
             return
         }

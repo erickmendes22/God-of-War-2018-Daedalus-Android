@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <cstdio>
+#include <cstring>
 #include "gnm_error.h"
 #include "gnmdriver.h"
 
@@ -20,6 +23,7 @@
 #include "core/libraries/videoout/video_out.h"
 #include "core/memory.h"
 #include "core/platform.h"
+#include "shader_recompiler/tlou2_gpu.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
@@ -63,12 +67,9 @@ static constexpr std::array indirect_sgpr_offsets{0u, 0u, 0x4cu, 0u, 0xccu, 0u, 
 // this flag in case we need it in the future.
 static constexpr bool UseNeoCompatSequences = false;
 
-// In case if `submitDone` is issued we need to block submissions until GPU idle
-static u32 submission_lock{};
-std::condition_variable cv_lock{};
-std::mutex m_wait_idle{};
 std::mutex m_submit_lock{};
-static u64 frames_submitted{};      // frame counter
+static std::mutex compute_submit_mutex;
+static std::atomic<u64> frames_submitted{};      // frame counter
 static bool send_init_packet{true}; // initialize HW state before first game's submit in a frame
 static s32 sdk_version{0};
 
@@ -78,16 +79,9 @@ static u32 asc_next_offs_dw[Liverpool::NumComputeRings];
 static VAddr tessellation_factors_ring_addr = -1;
 static constexpr u32 tessellation_offchip_buffer_size = 0x800000u;
 
-static void ResetSubmissionLock(Platform::InterruptId irq) {
-    std::unique_lock lock{m_wait_idle};
-    submission_lock = 0;
-    cv_lock.notify_all();
-}
-
 static void WaitGpuIdle() {
     HLE_TRACE;
-    std::unique_lock lock{m_wait_idle};
-    cv_lock.wait(lock, [] { return submission_lock == 0; });
+    liverpool->WaitSubmitBoundary();
 }
 
 // Write a special ending NOP packet with N DWs data block
@@ -162,7 +156,7 @@ s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
 
 int PS4_SYSV_ABI sceGnmAreSubmitsAllowed() {
     LOG_TRACE(Lib_GnmDriver, "called");
-    return submission_lock == 0;
+    return !liverpool || liverpool->SubmitsAllowed();
 }
 
 int PS4_SYSV_ABI sceGnmBeginWorkload(u32 workload_stream, u64* workload) {
@@ -199,8 +193,19 @@ s32 PS4_SYSV_ABI sceGnmComputeWaitOnAddress(u32* cmdbuf, u32 size, uintptr_t add
     return -1;
 }
 
-int PS4_SYSV_ABI sceGnmComputeWaitSemaphore() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+s32 PS4_SYSV_ABI sceGnmComputeWaitSemaphore(u32* cmdbuf, u32 size, u64 addr, u32 flags) {
+    if (!cmdbuf || size != 10) return -1;
+    // Four words of padding, a three-word WAIT, then three words of padding.
+    // The GNM reservation may contain old IB data. Clear unused NOP payloads.
+    const u32 words[10] = {
+        0xc0021000u, 0, 0, 0,
+        0xc0013900u, u32(addr), 0xe0000000u | ((flags & 1u) << 20) | (u32(addr >> 32) & 0xffffu),
+        0xc0011000u, 0, 0,
+    };
+    std::memcpy(cmdbuf, words, sizeof(words));
+    static std::atomic<unsigned> calls{};
+    if (calls.fetch_add(1, std::memory_order_relaxed) < 8)
+        std::fprintf(stderr, "TLOU2 GNM semaphore encoded words=10 flag=%u\n", flags & 1u);
     return ORBIS_OK;
 }
 
@@ -298,8 +303,11 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
         return;
     }
 
-    std::scoped_lock lk{m_submit_lock};
-    WaitGpuIdle();
+    // A pending graphics WAIT_REG_MEM may require a release from this ring.
+    // Do not queue its producer behind the graphics submit-done boundary.
+    std::scoped_lock lk{compute_submit_mutex};
+    if (gnm_vqid > Liverpool::NumComputeRings ||
+        !liverpool->asc_queues.is_allocated({gnm_vqid - 1})) return;
 
     if (DebugState.ShouldPauseInSubmit()) {
         DebugState.PauseGuestThreads();
@@ -308,6 +316,7 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
     auto vqid = gnm_vqid - 1;
     auto& asc_queue = liverpool->asc_queues[{vqid}];
 
+    if (next_offs_dw > asc_queue.ring_size_dw) return;
     auto& offs_dw = asc_next_offs_dw[vqid];
 
     if (next_offs_dw == offs_dw) {
@@ -627,9 +636,26 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 
     return -1;
 }
 
-int PS4_SYSV_ABI sceGnmDrawIndirectCountMulti() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
-    UNREACHABLE();
+s32 PS4_SYSV_ABI sceGnmDrawIndirectCountMulti(u32* cmdbuf, u32 size, u32 offset, u32 count,
+                                             u64 count_addr, u32 stage, u32 vertex, u32 instance,
+                                             u32 flags) {
+    if (!cmdbuf || size != 16 || stage >= ShaderStages::Max || vertex >= 16 || instance >= 16)
+        return -1;
+    const auto predicate = flags & 1 ? PM4Predicate::PredEnable : PM4Predicate::PredDisable;
+    const auto base = indirect_sgpr_offsets[stage];
+    cmdbuf = WriteTrailingNop<2>(cmdbuf);
+    cmdbuf = WriteHeader<PM4ItOpcode::DrawIndirectCountMulti>(
+        cmdbuf, 9, PM4ShaderType::ShaderGraphics, predicate);
+    cmdbuf[0] = offset;
+    cmdbuf[1] = vertex ? base + vertex : 0;
+    cmdbuf[2] = instance ? base + instance : 0;
+    cmdbuf[3] = count_addr ? 1u << 30 : 0;
+    cmdbuf[4] = count;
+    cmdbuf[5] = u32(count_addr);
+    cmdbuf[6] = u32(count_addr >> 32);
+    cmdbuf[7] = sizeof(DrawIndirectArgs);
+    cmdbuf[8] = 2u | (sceKernelIsNeoMode() ? flags & 0xe0000000u : 0u);
+    WriteTrailingNop<2>(cmdbuf + 9);
     return ORBIS_OK;
 }
 
@@ -1222,6 +1248,7 @@ int PS4_SYSV_ABI sceGnmMapComputeQueue(u32 pipe_id, u32 queue_id, VAddr ring_bas
         return ORBIS_GNM_ERROR_COMPUTEQUEUE_INVALID_READ_PTR_ADDR;
     }
 
+    std::scoped_lock lk{compute_submit_mutex};
     const auto vqid =
         liverpool->asc_queues.insert(VAddr(ring_base_addr), read_ptr_addr, ring_size_dw, pipe_id);
     // We need to offset index as `dingDong` assumes it to be from the range [1..64]
@@ -1230,6 +1257,7 @@ int PS4_SYSV_ABI sceGnmMapComputeQueue(u32 pipe_id, u32 queue_id, VAddr ring_bas
              gnm_vqid);
 
     const auto& queue = liverpool->asc_queues[vqid];
+    asc_next_offs_dw[vqid.index] = 0;
     *queue.read_addr = 0u;
 
     return gnm_vqid;
@@ -1297,16 +1325,6 @@ s32 PS4_SYSV_ABI sceGnmRegisterResource(void* res_handle, void* owner_handle, co
     LOG_TRACE(Lib_GnmDriver, "called");
     // Not available in retail firmware
     return ORBIS_GNM_ERROR_FAILURE;
-}
-
-int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDone() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
-    return ORBIS_OK;
-}
-
-int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
-    return ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceGnmRequestMipStatsReportAndReset() {
@@ -1591,8 +1609,13 @@ s32 PS4_SYSV_ABI sceGnmSetEsShader(u32* cmdbuf, u32 size, const u32* es_regs, u3
     return ORBIS_OK;
 }
 
-int PS4_SYSV_ABI sceGnmSetGsRingSizes() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+s32 PS4_SYSV_ABI sceGnmSetGsRingSizes(u32 esgs, u32 gsvs) {
+    const auto valid = [](u32 n) { return n >= 0x400000 && n <= 0x800000 && !(n & 0xfffff); };
+    if (!valid(esgs) || !valid(gsvs)) return 0x08000000;
+    if (liverpool) {
+        liverpool->regs.vgt_esgs_ring_size = esgs >> 8;
+        liverpool->regs.vgt_gsvs_ring_size = gsvs >> 8;
+    }
     return ORBIS_OK;
 }
 
@@ -1786,8 +1809,14 @@ int PS4_SYSV_ABI sceGnmSetSpiEnableSqCountersForUnitInstance() {
     return ORBIS_GNM_ERROR_FAILURE;
 }
 
-int PS4_SYSV_ABI sceGnmSetupMipStatsReport() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+s32 PS4_SYSV_ABI sceGnmSetupMipStatsReport(void* output, u32 size, u8 intervals,
+                                            u8 reports, u32 reset) {
+    // The driver starts with a 64-byte header followed by 2 KiB reports.
+    if (!output || (reinterpret_cast<uintptr_t>(output) & 0xffffff000000003fULL))
+        return 0x80000001u;
+    if (size < 0x1040 || (size & 0x7ff) != 0x40) return 0x80000002u;
+    std::memset(output, 0, size);
+    *static_cast<u32*>(output) = 0x40u;
     return ORBIS_OK;
 }
 
@@ -2089,6 +2118,7 @@ int PS4_SYSV_ABI sceGnmSqttWaitForEvent() {
 
 static inline s32 PatchFlipRequest(u32* cmdbuf, u32 size, u32 vo_handle, u32 buf_idx, u32 flip_mode,
                                    s64 flip_arg, void* unk) {
+    if (!cmdbuf || size < 64) return 0x80d11000;
     // check for `prepareFlip` packet
     cmdbuf += size - 64;
     ASSERT_MSG(cmdbuf[0] == 0xc03e1000, "Can't find `prepareFlip` packet");
@@ -2166,6 +2196,18 @@ static inline s32 PatchFlipRequest(u32* cmdbuf, u32 size, u32 vo_handle, u32 buf
             write_eop->data_lo = 0u;
             write_eop->data_hi = 0u;
         }
+    }
+
+    if (Shader::Tlou2::Enabled()) {
+        // Fuse the synthetic five-dword WRITE_DATA with the patched NOP.
+        // Preserve the label/EOP tail and the original 64-dword packet length.
+        const u32 words = nop->header.NumWords();
+        if (nop->data_block[0] != PM4CmdNop::PayloadType::PatchedFlip ||
+            words < 52 || words > 58) return 0x80d11000;
+        const auto token = VideoOut::FlipToken::Make(vo_handle, buf_idx, flip_arg);
+        cmdbuf[0] = PM4Type3Header{PM4ItOpcode::Nop, words + 4}.raw;
+        cmdbuf[1] = PM4CmdNop::PayloadType::PatchedFlip;
+        std::memcpy(cmdbuf + 2, &token, sizeof(token));
     }
 
     return ORBIS_OK;
@@ -2292,6 +2334,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
         }
     }
 
+    if (!count) return 0x80d11000;
     auto* cmdbuf = dcb_gpu_addrs[count - 1];
     const auto size_dw = dcb_sizes_in_bytes[count - 1] / 4;
 
@@ -2352,14 +2395,31 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[
                                                  ccb_gpu_addrs, ccb_sizes_in_bytes);
 }
 
+s32 PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDone(u32* gpu, u32 bytes, u32 vo, u32 index, u32 mode, s64 arg) {
+    return sceGnmRequestFlipAndSubmitDoneForWorkload(0, gpu, bytes, vo, index, mode, arg);
+}
+
+s32 PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload(u64, u32* gpu, u32 bytes, u32 vo, u32 index, u32 mode, s64 arg) {
+    if (!gpu || bytes < 256) return ORBIS_GNM_ERROR_SUBMISSION_NOT_ENOUGH_RESOURCES;
+    std::scoped_lock lk{m_submit_lock};
+    WaitGpuIdle();
+    gpu[0] = 0xc03e1000u;
+    gpu[1] = PM4CmdNop::PayloadType::PrepareFlip;
+    const auto result = PatchFlipRequest(gpu, 64, vo, index, mode, arg, nullptr);
+    if (result != ORBIS_OK) return result;
+    liverpool->SubmitGfx({gpu, 64}, {});
+    liverpool->SubmitDone();
+    send_init_packet = true;
+    ++frames_submitted;
+    DebugState.IncGnmFrameNum();
+    return ORBIS_OK;
+}
+
 s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
-        submission_lock = true;
-    }
     liverpool->SubmitDone();
     send_init_packet = true;
     ++frames_submitted;
@@ -2368,6 +2428,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
 }
 
 int PS4_SYSV_ABI sceGnmUnmapComputeQueue(u32 vqid) {
+    std::scoped_lock lk{compute_submit_mutex};
     liverpool->asc_queues.erase(Common::SlotId{vqid - 1});
     return ORBIS_OK;
 }
@@ -2732,7 +2793,12 @@ int PS4_SYSV_ABI Func_416B9079DE4CBACE() {
 }
 
 int PS4_SYSV_ABI Func_4774D83BB4DDBF9A() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+    // TLOU2-ARM-Launcher a1903eef, libSceGnmWaitFreeSubmit. Here each
+    // submission owns its copied buffers until its coroutine is destroyed.
+    if (liverpool && Shader::Tlou2::Enabled()) {
+        liverpool->SetWaitFreeSubmit(true);
+        std::fprintf(stderr, "TLOU2 WaitFreeSubmit=true\n");
+    }
     return ORBIS_OK;
 }
 
@@ -2802,7 +2868,12 @@ int PS4_SYSV_ABI Func_B489020B5157A5FF() {
 }
 
 int PS4_SYSV_ABI Func_BADE7B4C199140DD() {
-    LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
+    // TLOU2-ARM-Launcher a1903eef, libSceGnmWaitFreeSubmit. Here each
+    // submission owns its copied buffers until its coroutine is destroyed.
+    if (liverpool && Shader::Tlou2::Enabled()) {
+        liverpool->SetWaitFreeSubmit(false);
+        std::fprintf(stderr, "TLOU2 WaitFreeSubmit=false\n");
+    }
     return ORBIS_OK;
 }
 
@@ -2930,9 +3001,6 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     if (EmulatorSettings.IsCopyGpuBuffers()) {
         liverpool->ReserveCopyBufferSpace();
     }
-
-    Platform::IrqC::Instance()->Register(Platform::InterruptId::GpuIdle, ResetSubmissionLock,
-                                         nullptr);
 
     LIB_FUNCTION("b0xyllnVY-I", "libSceGnmDriver", 1, "libSceGnmDriver", sceGnmAddEqEvent);
     LIB_FUNCTION("b08AgtPlHPg", "libSceGnmDriver", 1, "libSceGnmDriver", sceGnmAreSubmitsAllowed);

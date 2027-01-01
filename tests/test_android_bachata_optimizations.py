@@ -38,6 +38,7 @@ class BachataOptimizationTests(unittest.TestCase):
         source = r'''
 #include <atomic>
 #include "video_core/gow_graphics_log.h"
+#include "shader_recompiler/tlou2_gpu.h"
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -87,6 +88,10 @@ int main() {
         assert(flat[16]==i+1);
     }
     assert(FindLowestBit(0)==0xffffffffu);
+    const u32 maxTest[]{SrtMagic,OpImm,0xffffffffu,OpImm,3,OpSMax,OpCopyDyn,16,OpEnd};
+    RunSrtProgram(maxTest,data,flat); assert(flat[16]==4);
+    const u32 minTest[]{SrtMagic,OpImm,0xffffffffu,OpImm,3,OpSMin,OpImm,7,OpAnd,OpCopyDyn,16,OpEnd};
+    RunSrtProgram(minTest,data,flat); assert(flat[16]==8);
     data[4]=33;
     SrtProgram stored{{SrtMagic, OpCopyImm, 4, 16, OpEnd}, nullptr};
     NativeSrtCode native; native.function = failing; stored.native = &native;
@@ -110,14 +115,37 @@ int main() {
     const u32 retry[]{SrtMagic,OpPushImm,0,OpCopyImm,3,16,OpPop,OpCopyImm,4,17,OpEnd};
     RunSrtProgram(retry,data,flat);
     assert(flat[16]==0 && flat[17]==33 && runtime_fault_recover==&previous);
+    assert(GowGraphicsLog::srtFault==1);
+    setenv("DAEDALUS_TLOU2_GPU","1",1);
+    unsigned reads=0;
+    Tlou2::SrtScope scope(&reads,[](void* ptr,u64,u64 n){
+        assert(n<=64); ++*static_cast<unsigned*>(ptr);
+    });
+    const u32 batch[]{SrtMagic,OpPushImm,0,OpCopyImm,0,16,OpCopyImm,1,17,
+                      OpCopyImm,2,18,OpPop,OpCopyImm,4,19,OpEnd};
+    RunSrtProgram(batch,data,flat);
+    assert(flat[16]==0 && flat[17]==0 && flat[18]==0 && flat[19]==33);
+    assert(runtime_fault_recover==&previous);
     assert(mprotect(page,4096,PROT_READ|PROT_WRITE)==0);
+    auto* table=page+0x5a0/4;
+    for(u32 i=0;i<48;++i)table[i]=11+i;
+    reads=0;RunSrtProgram(batch,data,flat);
+    assert(reads==1 && flat[16]==11 && flat[17]==12 && flat[18]==13 && flat[19]==33);
+    for(u32 start=0;start<16;start++)for(u32 len=1;len<=16;len++) {
+        std::vector<u32> run{SrtMagic,OpPushImm,0};
+        for(u32 i=0;i<len;i++)run.insert(run.end(),{OpCopyImm,start+i,16+i});
+        run.insert(run.end(),{OpPop,OpEnd});
+        reads=0;RunSrtProgram(run.data(),data,flat);
+        assert(reads==1+unsigned(((8+start)%16)+len>16));
+        for(u32 i=0;i<len;i++)assert(flat[16+i]==11+start+i);
+    }
     for (u32 i=0; i<8; ++i) {
         const u32 read[]{SrtMagic,OpPushImm,0,OpCopyImm,3+8*i,16,OpPop,OpCopyImm,4,17,OpEnd};
         page[0x5a0/4+3+8*i]=77+i;
         RunSrtProgram(read,data,flat);
         assert(flat[16]==77+i && flat[17]==33 && runtime_fault_recover==&previous);
     }
-    assert(GowGraphicsLog::srtFault==1);
+    assert(GowGraphicsLog::srtFault==4); // original word plus three scalar retries
     assert(munmap(page,4096)==0);
     // Re-register the existing bytecode cache without executing ARM64 instructions on x86.
     auto loaded = RegisterWalkerCode(reinterpret_cast<const u8*>(stored.words.data()), stored.words.size()*4);
@@ -170,6 +198,26 @@ int main() {
                 self.last_srt_value = struct.unpack('<I', bytes(uc.mem_read(0x4f000 - 128, 4)))[0]
                 return list(struct.unpack('<256I', bytes(uc.mem_read(0x30000, 1024))))
 
+            # Include opposite signs, INT_MIN and equal operands. Do not use
+            # the signed result as a memory index in this instruction test.
+            for a in [0, 1, 0x7fffffff, 0x80000000, 0xffffffff]:
+                for b in [0, 1, 0x7fffffff, 0x80000000, 0xffffffff]:
+                    for opcode, compare in [(22, min), (23, max)]:
+                        run([8, a, 8, b, opcode, 0x80000005, 40])
+                        expected = compare(a, b, key=lambda v: v ^ 0x80000000)
+                        self.assertEqual(self.last_srt_value, expected)
+
+                    run([8, a, 8, b, 24, 0x80000005, 40])
+                    self.assertEqual(self.last_srt_value, (a*b) >> 32)
+            def bits(x):
+                return struct.unpack('<I', struct.pack('<f', x))[0]
+            for n in [0,1,63,0x7fffffff,0x80000000,0xffffffff]:
+                for opcode, value in [(26, n if n < 2**31 else n-2**32), (27, n)]:
+                    run([8,n,opcode,0x80000005,40])
+                    self.assertEqual(self.last_srt_value,bits(value))
+            for x, n in [(1.9,1),(-2.8,-2),(0.,0),(1e20,2**31-1),(-1e20,-2**31),(float('nan'),0)]:
+                run([8,bits(x),25,0x80000005,40])
+                self.assertEqual(self.last_srt_value,n & 0xffffffff)
             # FindILsb32 indexes a descriptor table. Check all bit positions,
             # composite masks and the no-bit sentinel before the table lookup.
             for mask in [0, 0xffffffff, 0xf0, 0x80800000] + [1 << n for n in range(32)]:

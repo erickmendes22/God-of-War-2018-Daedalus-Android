@@ -96,10 +96,10 @@ jobs:
           bash tools/android/bionic/build_pkg.sh
           bash tools/android/bionic/build_apk.sh --package-only
           cd out/release
-          mv GOW2018-Android-v0.1.0-bionic-arm64.apk TLOU2-R16-arm64.apk
-          sha256sum TLOU2-R16-arm64.apk > TLOU2-R16-arm64.apk.sha256
+          mv GOW2018-Android-v0.1.0-bionic-arm64.apk TLOU2-R45-arm64.apk
+          sha256sum TLOU2-R45-arm64.apk > TLOU2-R45-arm64.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: TLOU2-R16-arm64
-          path: out/release/TLOU2-R16-arm64.apk*
+          name: TLOU2-R45-arm64
+          path: out/release/TLOU2-R45-arm64.apk*
           if-no-files-found: error

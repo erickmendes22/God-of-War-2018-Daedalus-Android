@@ -13,6 +13,7 @@
 #include "shader_recompiler/frontend/tlou2_vertex.h"
 #include <xxhash.h>
 #include <chrono>
+#include <dirent.h>
 #include "gow_flash_scan.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "gow3_toggles.h"
@@ -36,7 +37,10 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/renderer_vulkan/tlou2_transfer.h"
 #include "gow106_capture.h"
+#include "video_core/cpu_shaders/tlou_cpu.h"
+#include "video_core/cpu_shaders/tlou_memory.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include <vk_mem_alloc.h>
@@ -55,8 +59,20 @@ struct Probe17 {
     unsigned alphaHalf{}, alphaFull{}, additive{}, opaqueFx{}, skySamples{};
     bool done{}, temporal{};
     std::chrono::steady_clock::time_point started{};
-    // Keep detailed bindings bounded, then follow fixed landmarks for 90 flips.
+    // Keep detailed bindings bounded, then follow fixed landmarks for four more flips.
+    // Six flips total. Reserve four slots for the packed pre-copy,
+    // both resolve outputs and the display even when lighting consumed five.
+    bool Landmark(u64 flip) const {
+        return !temporal || (flip>=start && flip-start<6);
+    }
+    bool Room(const char* label) const {
+        const bool key=!std::strcmp(label,"tlou-packed-before") ||
+            !std::strcmp(label,"tlou-resolve") || !std::strcmp(label,"tlou-compute-display") ||
+            !std::strcmp(label,"tlou-display") || !std::strcmp(label,"display");
+        return count-flipBase < (temporal ? (key ? 9u : 5u) : 32u);
+    }
     void BeginSequence() {
+        std::fflush(trace);
         temporal=true;
         std::fprintf(trace,"sequence start event=%u grids=%u\n",event,count);
     }
@@ -64,7 +80,10 @@ struct Probe17 {
         if (done) return;
         const auto flip = FrameCapture::FlipCount();
         if (trace && !temporal && (flip >= start+2 || event >= 16000)) BeginSequence();
-        if (trace && (flip >= start+92 || event >= 500000)) {
+        // Poll at most once every 256 events for the wall-clock limit.
+        const bool timed_out = trace && !(event & 255u) &&
+            std::chrono::steady_clock::now() - started >= std::chrono::seconds(6);
+        if (trace && (flip >= start+6 || event >= 500000 || timed_out)) {
             std::fprintf(trace,"end events=%u grids=%u flips=%llu\n",event,count,
                          (unsigned long long)(flip-start));
             std::fclose(trace);
@@ -86,17 +105,28 @@ struct Probe17 {
         if (!root || std::remove((std::string(root)+"/request").c_str())!=0) return;
         started=std::chrono::steady_clock::now();
         dir=root;
+        // The launcher removes old grids. Remove only our own shader files.
+        if (auto* d=opendir(root)) {
+            while (auto* e=readdir(d)) {
+                const char* n=e->d_name;
+                if (std::strspn(n,"0123456789abcdef")==16 && std::strcmp(n+16,".gcn")==0)
+                    std::remove((dir+"/"+n).c_str());
+            }
+            closedir(d);
+        }
         Capture106::Begin();
         trace=std::fopen((dir+"/passes.txt").c_str(),"w");
         if (!trace) return;
         start=flip;
         std::fprintf(stderr,"GOW2018 capture: started at flip %llu\n",(unsigned long long)start);
         std::fprintf(trace,"96x54 grid, native little-endian Vulkan texels, mip=0 layer=0. Event order is GPU command order.\n");
+        // A partial trace must remain exportable if the game stops mid-frame.
+        std::fflush(trace);
     }
     void Grid(const Instance& device, Scheduler& scheduler, VideoCore::Image& im,
               const char* label) {
         const u32 w=im.info.size.width,h=im.info.size.height;
-        if (!trace || count>=874 || count-flipBase>=(temporal ? 9u : 32u) || !im.backing || im.backing->num_samples!=1 ||
+        if (!trace || count>=874 || !Room(label) || !im.backing || im.backing->num_samples!=1 ||
             !im.backing->subresource_states.empty() || im.info.props.is_depth ||
             im.info.props.is_volume || im.info.props.is_block || im.scene_proxy ||
             w<480 || w>2048 || h<270 || h>1200 || w*10<h*14 || w*10>h*22 ||
@@ -228,9 +258,33 @@ void Rasterizer::ProbePass(const Pipeline* pipeline, bool indirect, bool before)
                          : pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const u64 shader=stage ? stage->pgm_hash : 0;
     p.probeShader=shader;
+    if (cs && !before && Shader::Tlou2::Enabled() && shader==0xf5d89ee0032e4764ULL &&
+        p.Landmark(flip101)) {
+        for (auto id : bound_images) {
+            if (!id) continue;
+            auto& image=texture_cache.GetImage(id);
+            if (image.backing && image.info.pixel_format==vk::Format::eA2B10G10R10UnormPack32 &&
+                (image.backing->state.access_mask & vk::AccessFlagBits2::eShaderWrite)) {
+                const auto n=p.count;
+                p.Grid(instance,scheduler,image,"tlou-compute-display");
+                if (p.count!=n) ++p.display;
+            }
+        }
+    }
     const auto& regs=Regs();
     const bool blend=!cs && regs.blend_control[0].enable;
     const bool quad=!cs && !indirect && regs.num_indices<=6;
+    // Follow the actual Android resolve even after the generic compute quota.
+    if (cs && shader==0x62739333b205bedfULL && !before &&
+        p.Landmark(flip101)) {
+        for (auto id : bound_images) {
+            if (!id) continue;
+            auto& im=texture_cache.GetImage(id);
+            if (!im.backing || !(im.backing->state.access_mask & vk::AccessFlagBits2::eShaderWrite))
+                continue;
+            p.Grid(instance,scheduler,im,"tlou-resolve");
+        }
+    }
     if (p.temporal) {
         if (before) ++p.event;
         // Match the lighting inputs by format, not a rotating guest address.
@@ -253,6 +307,18 @@ void Rasterizer::ProbePass(const Pipeline* pipeline, bool indirect, bool before)
                 p.Grid(instance,scheduler,*normal,"lighting-normal");
                 p.Grid(instance,scheduler,*depth,"lighting-scalar");
                 ++p.compute;
+            }
+        }
+        // The Android display is composited by compute, followed by a blended
+        // UI draw. Sample that target once per selected flip, including non-quads.
+        if (!cs && !before && !p.display && p.Landmark(flip101) &&
+            Shader::Tlou2::Enabled() && regs.color_buffers[0] && cb_descs[0].first &&
+            std::find(bound_images.begin(),bound_images.end(),cb_descs[0].first)!=bound_images.end()) {
+            auto& target=texture_cache.GetImage(cb_descs[0].first);
+            if (FrameCapture::IsDisplayBuffer(target.info.guest_address)) {
+                const auto n=p.count;
+                p.Grid(instance,scheduler,target,"tlou-display");
+                if (p.count!=n) ++p.display;
             }
         }
         if (!quad || blend || !regs.color_buffers[0] || !cb_descs[0].first ||
@@ -376,6 +442,13 @@ void Rasterizer::ProbePass(const Pipeline* pipeline, bool indirect, bool before)
     }
     const bool screen=FrameCapture::IsDisplayBuffer(address);
     const bool change=p.lastTarget!=address || p.lastShader!=shader;
+    if (before && change && shader==0xc29dfed3ULL && Shader::Tlou2::Enabled()) {
+        const auto& cb=regs.color_buffers[0];
+        std::fprintf(p.trace,"  hdr-backing uid=%llu flags=%#x pitch=%u tile=%u cmask=%#llx clear=%08x/%08x\n",
+            (unsigned long long)im.image_uid,unsigned(im.flags),im.info.pitch,unsigned(im.info.tile_mode),
+            (unsigned long long)cb.CmaskAddress(),cb.clear_word0,cb.clear_word1);
+        p.Grid(instance,scheduler,im,"tlou-before-hdr");
+    }
     if (change && (screen || quad || p.geometry<3) && (screen ? p.display<2 : p.count-p.flipBase<30)) {
         if (!before || (quad && blend)) {
             const u32 n=p.count;
@@ -459,24 +532,24 @@ inline AmdGpu::CbDbExtent Rasterizer::DbExtent() const {
 }
 
 namespace {
-/// magic_enum::enum_contains, from a table: it scans every enumerator (per texture per draw).
-bool IsKnownFormat(AmdGpu::DataFormat data_fmt, AmdGpu::NumberFormat num_fmt) {
-    static const auto tables = [] {
-        std::pair<std::array<bool, 256>, std::array<bool, 256>> t{};
-        for (const auto value : magic_enum::enum_values<AmdGpu::DataFormat>()) {
-            if (static_cast<u32>(value) < 256) {
-                t.first[static_cast<u32>(value)] = true;
-            }
-        }
-        for (const auto value : magic_enum::enum_values<AmdGpu::NumberFormat>()) {
-            if (static_cast<u32>(value) < 256) {
-                t.second[static_cast<u32>(value)] = true;
-            }
-        }
-        return t;
-    }();
-    const u32 d = static_cast<u32>(data_fmt), n = static_cast<u32>(num_fmt);
-    return d < 256 && n < 256 && tables.first[d] && tables.second[n];
+// FMASK is metadata, not a Vulkan sampled surface. The shader pass handles
+// explicit FMASK reads. A live T# can change format after shader compilation.
+bool IsKnownFormat(AmdGpu::DataFormat data_fmt, AmdGpu::NumberFormat num_fmt, bool storage) {
+    if (AmdGpu::IsFmask(data_fmt) || data_fmt == AmdGpu::DataFormat::FormatInvalid ||
+        LiverpoolToVK::TrySurfaceFormat(data_fmt, num_fmt) == vk::Format::eUndefined)
+        return false;
+    // Storage views use the linear equivalent even if the backing is sRGB.
+    return !storage || num_fmt != AmdGpu::NumberFormat::Srgb ||
+           LiverpoolToVK::TrySurfaceFormat(data_fmt, AmdGpu::NumberFormat::Unorm) !=
+               vk::Format::eUndefined;
+}
+
+bool IsUsableSharp(const AmdGpu::Image& sharp, bool storage) {
+    if (!IsKnownFormat(sharp.GetDataFmt(), sharp.GetNumberFmt(), storage)) return false;
+    if (!Shader::Tlou2::Enabled()) return true;
+    return sharp.GetDataFmt() != AmdGpu::DataFormat::Format32_32_32 &&
+           sharp.base_array <= sharp.last_array && sharp.Pitch() >= sharp.width + 1u &&
+           (!sharp.IsTiled() || sharp.Pitch() % 8u == 0);
 }
 } // namespace
 
@@ -1837,6 +1910,43 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     scheduler.KickRecording();
 }
 
+static void CaptureSimulation(u64 hash, VAddr addr) {
+    // The Linux translator needs GCN, not the SPIR-V cache. Save only these
+    // dispatches during an explicit local GPU capture. Exclude data and heaps.
+    if (probe17.trace && Shader::Tlou2::Enabled()) {
+        const unsigned slot=VideoCore::TlouCpu::Slot(hash);
+        static thread_local std::array<u64,6> captured{};
+        static thread_local u64 capture=~0ULL;
+        if (capture!=probe17.start) { captured.fill(0); capture=probe17.start; }
+        if (slot<captured.size() && captured[slot]!=hash) {
+
+            auto* memory=Core::Memory::Instance();
+            if (addr && memory->ClampRangeSize(addr,8)>=8) {
+                u32 header[2];
+                std::memcpy(header,reinterpret_cast<const void*>(addr),8);
+                const u64 bytes=(u64(header[1])+1)*8;
+                if (header[0]==0xbeeb03ff && bytes<=262144 &&
+                    memory->ClampRangeSize(addr,bytes+sizeof(AmdGpu::BinaryInfo))>=bytes+sizeof(AmdGpu::BinaryInfo)) {
+                    AmdGpu::BinaryInfo bi{};
+                    std::memcpy(&bi,reinterpret_cast<const void*>(addr+bytes),sizeof(bi));
+                    if (bi.Valid() && bi.shader_hash==hash && bi.length>=8 &&
+                        bi.length<=bytes && !(bi.length%4)) {
+                        const auto path=probe17.dir+fmt::format("/{:016x}.gcn",hash);
+                        if (FILE* out=std::fopen(path.c_str(),"wb")) {
+                            const bool ok=std::fwrite(reinterpret_cast<void*>(addr),1,bi.length,out)==bi.length;
+                            if (!std::fclose(out) && ok) {
+                                captured[slot]=hash;
+                                std::fprintf(stderr,"TLOU2 local GCN %016llx bytes=%u\n",
+                                    (unsigned long long)hash,u32(bi.length));
+                            } else std::remove(path.c_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
     Gow3Stats::dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -1853,6 +1963,98 @@ void Rasterizer::DispatchDirect() {
         return;
     }
     const DrawPredication pred{.predicated = liverpool->IsPacketPredicated()};
+    // The CPU path runs on the command thread. Never send a blocking request
+    // back to that thread. Read back only GPU-dirty inputs and stage all stores.
+    if (!pipelined && !pred.predicated && Shader::Tlou2::Enabled()) {
+        namespace Cpu=VideoCore::TlouCpu;
+        const auto& stage=pipeline->GetStage(Shader::SwStage::Compute);
+        const auto& reg=CsRegs();
+        if (auto kernel=Cpu::Find(stage.pgm_hash)) {
+            const auto begin=std::chrono::steady_clock::now();
+            Cpu::Memory memory;
+            unsigned unused=0;
+            u64 rejected_addr=0,rejected_size=0;
+            const auto run=[&]() -> const char* {
+
+                if (!stage.images.empty() || reg.dim_x!=1 || reg.dim_y!=1 || reg.dim_z!=1 ||
+                    reg.start_x || reg.start_y || reg.start_z || reg.settings.scratch_en)
+                    return "layout";
+                Cpu::Job job{};
+                job.threads={reg.num_thread_x.full,reg.num_thread_y.full,reg.num_thread_z.full};
+                job.users=reg.settings.num_user_regs;
+                job.lds_words=reg.SharedMemSize()/4;
+                std::copy_n(reg.user_data.begin(),job.user.size(),job.user.begin());
+                for (const auto& desc:stage.buffers) {
+                    if (desc.IsSpecial()) continue;
+                    const auto buf=desc.GetSharp(stage);
+                    const u64 bytes=u64(buf.num_records)*std::max(1u,u32(buf.stride));
+                    if (!buf.base_address || !bytes) continue;
+                    // The Linux port identifies unused V# slots holding floats or
+                    // commands. In particular mtype=0 with padding0=0x30 is real
+                    // shader-private memory used by hair/cloth. Retain it.
+                    // An omitted slot accessed by the translated shader fails
+                    // Resolve, discards staged writes and runs the GPU fallback.
+                    const auto selector=[](u32 n){return n!=2 && n!=3;};
+                    const bool known=buf.mtype==3 || buf.mtype==4 ||
+                        (buf.mtype==0 && buf._padding0==0x30);
+                    if (!known || buf._padding1 || !selector(buf.dst_sel_x) ||
+                        !selector(buf.dst_sel_y) || !selector(buf.dst_sel_z) ||
+                        !selector(buf.dst_sel_w) || !Cpu::Memory::Valid(buf.base_address,bytes) ||
+                        !IsMapped(buf.base_address,1)) {
+                        ++unused;
+                        continue;
+                    }
+                    if (!memory.Add(buf.base_address,bytes,desc.is_written)) {
+                        rejected_addr=buf.base_address;
+                        rejected_size=bytes;
+                        return memory.rejection;
+                    }
+                }
+                if (std::none_of(memory.ranges.begin(),memory.ranges.end(),
+                                 [](const auto& r){return r.writable;})) return "outputs";
+                memory.owner=this;
+                memory.prepare=[](void* self,u64 addr,u64 bytes,bool table) {
+                    auto& r=*static_cast<Rasterizer*>(self);
+                    if (Core::Memory::Instance()->ClampRangeSize(addr,bytes)!=bytes) return false;
+                    if (table) {
+                        SyncSrtRead(self,addr,bytes);
+                        return true;
+                    }
+                    return r.IsMapped(addr,bytes) && (!r.buffer_cache.IsRegionGpuModified(addr,bytes)
+                        || r.ReadMemory(addr,bytes,true));
+                };
+                job.access={&memory,Cpu::Memory::Resolve};
+                scheduler.WaitHostCopies();
+                if (!Cpu::Run(kernel,job)) return "execution";
+                if (!memory.Commit([&](u64 addr,u64 bytes){return InvalidateMemory(addr,bytes,true);}))
+                    return "commit";
+                return nullptr;
+            };
+            const char* why=run();
+            static thread_local unsigned calls[6][2]{};
+            const auto slot=Cpu::Slot(stage.pgm_hash);
+            auto& n=calls[slot][why!=nullptr];
+            if (++n<=2 || n%256==0) {
+                const auto us=std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now()-begin).count();
+                std::fprintf(stderr,"TLOU2 simulation hash=%016llx path=%s reason=%s count=%u us=%lld buffers=%zu bytes=%llu groups=%ux%ux%u unused=%u rejected=%#llx/%llu\n",
+                    (unsigned long long)stage.pgm_hash,why?"gpu":"cpu",why?why:"ok",n,(long long)us,
+                    memory.ranges.size(),(unsigned long long)memory.total,u32(reg.dim_x),u32(reg.dim_y),u32(reg.dim_z),
+                    unused,(unsigned long long)rejected_addr,(unsigned long long)rejected_size);
+            }
+            if (!why) {
+                if (probe17.trace) {
+                    CaptureSimulation(stage.pgm_hash,reg.Address<VAddr>());
+                    std::fprintf(probe17.trace,"cpu-simulation hash=%016llx flip=%llu event=%u bytes=%llu\n",
+                        (unsigned long long)stage.pgm_hash,
+                        (unsigned long long)(FrameCapture::FlipCount()-probe17.start),
+                        ++probe17.event,(unsigned long long)memory.total);
+                }
+                DebugState.IncDispatch();
+                return;
+            }
+        }
+    }
     if (pipelined) {
         PostDraw(pipeline, nullptr, false, 0, pred, &CsRegs());
         return;
@@ -1870,6 +2072,8 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline, const DrawPredi
     const auto& cs_program = CsRegs();
 
     const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+    if (probe17.trace) CaptureSimulation(cs.pgm_hash,cs_program.Address<VAddr>());
+
     // After the resource binding: its transfers (image uploads, downloads) mark themselves.
     const auto mark = [&] {
         if (pipeline->Spatial111()) {
@@ -1934,7 +2138,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline, const DrawPredi
     if (cs.pgm_hash == 0x2b5ba6df) mark();
 
     const vk::Pipeline handle = pipeline->Handle();
-    const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
+    // Boboetto a1903eef: at reduced resolutions the separate tail pass
+    // still starts at row 264. Extend just this dispatch, preserving guest registers.
+    const bool extra_row = Shader::Tlou2::Enabled() && cs.pgm_hash == 0x516bdcccce62c31eULL &&
+        cs_program.num_thread_x.full == 8 && cs_program.num_thread_y.full == 8 &&
+        cs_program.dim_z == 1 && cs_program.dim_y > 0 && cs_program.dim_y < 33;
+    const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y + extra_row, dim_z = cs_program.dim_z;
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
     }
@@ -1945,6 +2154,62 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline, const DrawPredi
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
         predication.EndDraw(cmdbuf, std::nullopt, pred.predicated, predicate_state);
     });
+    // The R33 capture shows stale packed output while the paired history advances.
+    // Only mirror the known full-screen, unpredicated dual-output resolve.
+    if (cs.pgm_hash == Shader::Tlou2::ResolveHash && Shader::Tlou2::Enabled() &&
+        !pred.predicated && dim_x == 160 && dim_y == 90 && dim_z == 1 &&
+        cs_program.num_thread_x.full == 8 && cs_program.num_thread_y.full == 8) {
+        constexpr auto wide = vk::Format::eR16G16B16A16Sfloat;
+        constexpr auto packed = vk::Format::eB10G11R11UfloatPack32;
+        VideoCore::Image *src = nullptr, *dst = nullptr;
+        unsigned writes = 0;
+        for (auto id : bound_images) {
+            if (!id) continue;
+            auto& im = texture_cache.GetImage(id);
+            if (!im.backing || !(im.backing->state.access_mask & vk::AccessFlagBits2::eShaderWrite))
+                continue;
+            ++writes;
+            const auto& ci = im.backing->image.image_ci;
+            if (im.scene_proxy || !im.backing->subresource_states.empty() ||
+                im.backing->state.layout != vk::ImageLayout::eGeneral ||
+                ci.format != im.info.pixel_format || ci.imageType != vk::ImageType::e2D ||
+                !Shader::Tlou2::ResolveShape(ci.extent.width, ci.extent.height, ci.extent.depth,
+                                            ci.mipLevels, ci.arrayLayers, im.backing->num_samples))
+                continue;
+            if (ci.format == wide && (ci.usage & vk::ImageUsageFlagBits::eTransferSrc)) src = &im;
+            if (ci.format == packed && (ci.usage & vk::ImageUsageFlagBits::eTransferDst)) dst = &im;
+        }
+        const bool copy = writes == 2 && src && dst &&
+            src->info.guest_address != dst->info.guest_address &&
+            instance.IsFormatSupported(wide, vk::FormatFeatureFlagBits2::eBlitSrc) &&
+            instance.IsFormatSupported(packed, vk::FormatFeatureFlagBits2::eBlitDst);
+        static thread_local unsigned seen[2]{};
+        if (++seen[copy] <= 2)
+            std::fprintf(stderr, "TLOU2 HDR pair copy=%d writes=%u wide=%d packed=%d dims=%ux%u\n",
+                         int(copy), writes, int(!!src), int(!!dst), dim_x, dim_y);
+        if (copy) {
+            if (probe17.trace && probe17.Landmark(FrameCapture::FlipCount()))
+                probe17.Grid(instance, scheduler, *dst, "tlou-packed-before");
+            const auto a = src->backing->state, b = dst->backing->state;
+            runtime.Transit(src, vk::ImageLayout::eTransferSrcOptimal,
+                            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+            runtime.Transit(dst, vk::ImageLayout::eTransferDstOptimal,
+                            vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
+            runtime.FlushBarriers();
+            const vk::Image from = src->backing->image, to = dst->backing->image;
+            const std::array offsets{vk::Offset3D{}, vk::Offset3D{1280,720,1}};
+            const vk::ImageBlit region{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor,0,0,1}, .srcOffsets = offsets,
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor,0,0,1}, .dstOffsets = offsets};
+            scheduler.Record([from,to,region](vk::CommandBuffer cmd) {
+                cmd.blitImage(from, vk::ImageLayout::eTransferSrcOptimal, to,
+                              vk::ImageLayout::eTransferDstOptimal, region, vk::Filter::eNearest);
+            });
+            runtime.Transit(src, a.layout, a.pl_stage, a.access_mask);
+            runtime.Transit(dst, b.layout, b.pl_stage, b.access_mask);
+            runtime.FlushBarriers();
+        }
+    }
     if (probe17.trace) ProbePass(pipeline, false, false);
     DebugState.IncDispatch();
 
@@ -1979,6 +2244,34 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
                                         const DrawPredication& pred) {
     Shader::Tlou2::TlouBootPacket boot_packet{"DispatchIndirectRecord"};
     scheduler.PopPendingOperations();
+    // Read the GPU-produced argument triplet before binding the consumer. Never
+    // validate a stale CPU alias and then submit a different, mutable triplet.
+    const bool checked = Shader::Tlou2::Enabled();
+    std::array<u32, 3> groups{};
+    if (checked) {
+        if (!address || (address & 3) || size < sizeof(groups) || !IsMapped(address, sizeof(groups))) {
+            std::fprintf(stderr, "TLOU2 invalid indirect address=%#llx size=%u\n",
+                         (unsigned long long)address, size);
+            return;
+        }
+        const auto [src, off] = buffer_cache.ObtainBuffer(address, sizeof(groups), false);
+        const auto staging = runtime.GetStagingPool().Request(sizeof(groups), VideoCore::MemoryType::HostCached);
+        const std::array<vk::BufferCopy, 1> copy{{{off, staging.offset, sizeof(groups)}}};
+        scheduler.EndRendering();
+        runtime.CopyBuffer(src, staging.buffer, copy);
+        scheduler.Finish();
+        staging.buffer->Invalidate(staging.offset, staging.size);
+        std::memcpy(groups.data(), staging.mapped, sizeof(groups));
+        const auto [x,y,z] = groups;
+        if (!x || !y || !z) return;
+        if (!Shader::Tlou2::SafeDispatch(x,y,z)) {
+            static std::atomic<unsigned> rejected{};
+            if (rejected.fetch_add(1) < 32)
+                std::fprintf(stderr, "TLOU2 blocked indirect cs=%016llx groups=%ux%ux%u\n",
+                    (unsigned long long)pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, x,y,z);
+            return;
+        }
+    }
     const u32 offset = 0;
 
     if (!BindResources(pipeline)) {
@@ -2003,7 +2296,8 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
     scheduler.Record([=, this](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
         predication.BeginDraw(cmdbuf, std::nullopt, pred.predicated, predicate_state);
-        cmdbuf.dispatchIndirect(args, args_offset);
+        if (checked) cmdbuf.dispatch(groups[0], groups[1], groups[2]);
+        else cmdbuf.dispatchIndirect(args, args_offset);
         predication.EndDraw(cmdbuf, std::nullopt, pred.predicated, predicate_state);
     });
     if (probe17.trace) ProbePass(pipeline, true, false);
@@ -2116,7 +2410,7 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
         const auto num_fmt = tsharp.GetNumberFmt();
         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid ||
             !memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-            !IsKnownFormat(data_fmt, num_fmt)) {
+            !IsUsableSharp(tsharp, image_desc.is_written)) {
             continue; // null descriptor
         }
         if (!FitsImageShape(tsharp, instance.MaxImageArrayLayers())) return false;
@@ -2176,6 +2470,35 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             if (rejected.fetch_add(1, std::memory_order_relaxed) < 4)
                 std::fprintf(stderr, "TLOU2: skipped invalid compute list length=%u\n",
                              cs.FlatUserData()[16]);
+            return false;
+        }
+    }
+    size_t total_descriptors = 0;
+    u32 total_buffers = 0;
+    for (const auto* stage : pipeline->GetStages()) {
+        if (!stage) continue;
+        size_t slots = stage->images.size();
+        // One slot per ordinary image. Count expanded tables and mip arrays
+        // before taking any pointers into the fixed descriptor storage.
+        for (const auto& image : stage->images) {
+            if (image.table.count || image.mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex)
+                slots += image.NumBindings(*stage) - 1;
+        }
+        total_descriptors += slots + stage->samplers.size();
+        if (slots > image_bindings.capacity() || total_descriptors + 9 > image_infos.capacity()) {
+            static std::atomic<unsigned> reported{};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "TLOU2 image layout overflow shader=%llx slots=%zu total=%zu\n",
+                             static_cast<unsigned long long>(stage->pgm_hash), slots, total_descriptors);
+            return false;
+        }
+        total_buffers += stage->buffers.size();
+        const auto limit = Shader::PushData::OffsetCapacity(instance.StorageMinAlignment() <= 16);
+        if (total_buffers > limit) {
+            static std::atomic<unsigned> warned{};
+            if (warned.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "TLOU2 buffer layout overflow shader=%llx buffers=%u limit=%u\n",
+                             static_cast<unsigned long long>(stage->pgm_hash), total_buffers, limit);
             return false;
         }
     }
@@ -2632,6 +2955,98 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
     // will need its full emulation anyways.
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
 
+    if (Shader::Tlou2::Enabled()) {
+        if (info.pgm_hash == 0x62739333669232afULL || info.pgm_hash == 0xd2f219cd669232afULL) {
+            if (info.images.size() == 1) {
+                const auto mask = info.images[0].GetSharp(info);
+                for (const auto& desc : info.buffers) {
+                    if (!mask || desc.IsSpecial() || !desc.is_written) continue;
+                    const auto dst = desc.GetSharp(info);
+                    if (texture_cache.ClearHtileSlice(dst.base_address,dst.GetSize(),
+                                                      mask.width+1,mask.height+1)) {
+                        static std::atomic_uint seen{};
+                        if (seen.fetch_add(1,std::memory_order_relaxed)<8)
+                            std::fprintf(stderr,"TLOU2 mask to HTile %ux%u\n",
+                                         u32(mask.width+1),u32(mask.height+1));
+                    }
+                }
+            }
+            return false; // execute the shader even if ownership was unconfirmed
+        }
+        if (!info.images.empty()) return false;
+        using namespace TlouTransfer;
+        const auto ud = info.UserData();
+        const auto& regs = CsRegs();
+        const bool linear = regs.dim_y==1 && regs.dim_z==1 && regs.num_thread_x.full==64;
+        if (RawCopy(info.pgm_hash)) {
+            bool copied = false;
+            if (linear && ud.size() >= 9) {
+                AmdGpu::Buffer src{}, dst{};
+                std::memcpy(&src, ud.data(), sizeof(src));
+                std::memcpy(&dst, ud.data()+4, sizeof(dst));
+                const u64 bytes = u64(ud[8])*8;
+                if (src.GetStride()==8 && dst.GetStride()==8 && !src.swizzle_enable &&
+                    !dst.swizzle_enable && !src.add_tid_enable && !dst.add_tid_enable &&
+                    src.GetSize()==bytes && dst.GetSize()==bytes && u64(regs.dim_x)*64>=ud[8] &&
+                    ValidRange(src.base_address,bytes) && ValidRange(dst.base_address,bytes)) {
+                    copied = texture_cache.CopyHtile(src.base_address,dst.base_address,bytes);
+                }
+            }
+            if (!copied) {
+                for (const auto& d : info.buffers)
+                    if (!d.IsSpecial() && d.is_written)
+                        texture_cache.ForgetCopiedMeta(d.GetSharp(info).base_address);
+            } else {
+                static std::atomic_uint copies{};
+                if (copies.fetch_add(1)<8) std::fprintf(stderr,"TLOU2 HTile copied words=%u\n",ud[8]);
+            }
+            return false;
+        }
+        const unsigned words = FillWords(info.pgm_hash);
+        for (const auto& desc : info.buffers) {
+            if (desc.IsSpecial() || !desc.is_written) continue;
+            const auto dst = desc.GetSharp(info);
+            const VAddr address = dst.base_address;
+            if (!address) continue;
+            texture_cache.ForgetCopiedMeta(address);
+            if (!words && !texture_cache.IsMeta(address)) continue;
+            u64 bytes = dst.GetSize();
+            bool depth_fill = false, expanded = false;
+            if (words) {
+                if (!linear || ud.size()<=4+words || dst.swizzle_enable || dst.add_tid_enable)
+                    continue;
+                const auto fmt = dst.GetDataFmt();
+                const u32 n = fmt==AmdGpu::DataFormat::Format32 ? 1 :
+                    (words==2 && fmt==AmdGpu::DataFormat::Format32_32) ? 2 :
+                    (words==4 && fmt==AmdGpu::DataFormat::Format32_32_32_32) ? 4 : 0;
+                if (!n || dst.GetStride()!=4*n) continue;
+                bytes = 4*n*std::min<u64>({u64(regs.dim_x)*64,u64(ud[4+words]),u64(dst.num_records)});
+                if (!bytes) continue;
+                depth_fill = true;
+                expanded = true;
+                for (u32 j=0;j<n;++j) {
+                    depth_fill &= DepthWord(ud[4+j]);
+                    expanded &= (ud[4+j]&15u)==15u;
+                }
+                if (!texture_cache.IsMeta(address)) {
+                    // No owner to confirm the interpretation yet. Only remember
+                    // the title's known all-far patterns, never arbitrary data.
+                    for (u32 j=0;j<n;++j)
+                        depth_fill &= ud[4+j]==0xfffffff0u || ud[4+j]==0xfffc000fu ||
+                                      ud[4+j]==0xfffff3ffu;
+                }
+            }
+            const auto action = texture_cache.TrackHtileWrite(address,bytes,depth_fill,expanded);
+            if (action) {
+                static std::atomic_uint seen[6]{};
+                if (seen[action].fetch_add(1)<8)
+                    std::fprintf(stderr,"TLOU2 HTile action=%u cs=%016llx bytes=%llu value=%08x\n",
+                        action,(unsigned long long)info.pgm_hash,(unsigned long long)bytes,
+                        words && ud.size()>4 ? ud[4] : 0);
+            }
+        }
+        if (words) return false;
+    }
     // Assume if a shader reads metadata, it is a copy shader.
     for (const auto& desc : info.buffers) {
         const VAddr address = desc.GetSharp(info).base_address;
@@ -2671,6 +3086,9 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
         return false;
     }
 
+    // Do not turn the title's eight-byte plane copy into a whole image copy.
+    if (Shader::Tlou2::Enabled() && (TlouTransfer::RawCopy(info.pgm_hash) ||
+                                    TlouTransfer::FillWords(info.pgm_hash))) return false;
     // Those 2 buffers must both be formatted. One must be source and another destination.
     const auto& desc0 = info.buffers[0];
     const auto& desc1 = info.buffers[1];
@@ -2724,6 +3142,8 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
         return false;
     }
 
+    if (Shader::Tlou2::Enabled() && (TlouTransfer::RawCopy(info.pgm_hash) ||
+                                    TlouTransfer::FillWords(info.pgm_hash))) return false;
     // From those 2 buffers, first must hold the clear vector and second the image being cleared
     const auto& desc0 = info.buffers[0];
     const auto& desc1 = info.buffers[1];
@@ -2798,7 +3218,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address),
                                                ring->size / sizeof(float));
                 }
-                push_data.AddOffset(binding.buffer, 0);
+                push_data.AddOffset(binding.buffer, 0, instance.StorageMinAlignment() <= 16);
             }
             buffer_infos.emplace_back(constant_ring->Handle(), ring->offset, ring->size);
         } else if (desc.IsSpecial()) {
@@ -2908,7 +3328,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
                                 stage.pgm_hash);
                 }
-                push_data.AddOffset(binding.buffer, adjust);
+                push_data.AddOffset(binding.buffer, adjust, instance.StorageMinAlignment() <= 16);
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
                 if (desc.is_written) {
@@ -3016,6 +3436,22 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         u32 valid_mask = 0;
         for (u32 slot = 0; slot < (table_count ? table_count : 1u); ++slot) {
             const auto tsharp = table_count ? image_desc.GetTableSharp(stage, slot) : representative;
+            if (tsharp && !IsUsableSharp(tsharp, image_desc.is_written)) {
+                // Preserve descriptor indices and retry the next draw. Never store a
+                // rejected binding in the texture set cache, even for a table hole.
+                set_ok = false;
+                static std::atomic_uint rejected_pairs{};
+                if (rejected_pairs.fetch_add(1, std::memory_order_relaxed) < 24)
+                    std::fprintf(stderr, "TLOU2 invalid surface shader=%#llx image=%u slot=%u dfmt=%u nfmt=%u storage=%u pitch=%u width=%u\n",
+                        (unsigned long long)stage.pgm_hash, image_index, slot,
+                        u32(tsharp.GetDataFmt()), u32(tsharp.GetNumberFmt()), u32(image_desc.is_written),
+                        tsharp.Pitch(), u32(tsharp.width + 1));
+                image_bindings.emplace_back(VideoCore::ImageId{}, &image_desc_storage.emplace_back());
+                image_binding_entries.push_back(nullptr);
+                binding_proxy_ok.push_back(false);
+                if (!table_count) image_descriptor_array_sizes.push_back(1);
+                continue;
+            }
             if (tsharp && !FitsImageShape(tsharp, instance.MaxImageArrayLayers())) {
                 static std::atomic<unsigned> rejected{};
                 if (rejected.fetch_add(1, std::memory_order_relaxed) < 24)
@@ -3035,7 +3471,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 // A descriptor array has one SPIR-V type. Preserve holes so the
                 // shader's original index still selects the correct entry.
                 if (!tsharp || !memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-                    !IsKnownFormat(tsharp.GetDataFmt(), tsharp.GetNumberFmt()) ||
+                    (image_desc.is_written && (tsharp.GetDataFmt() != representative.GetDataFmt() ||
+                     tsharp.GetNumberFmt() != representative.GetNumberFmt())) ||
                     tsharp.GetViewType(image_desc.is_array) != representative.GetViewType(image_desc.is_array) ||
                     AmdGpu::IsInteger(tsharp.GetNumberFmt()) != AmdGpu::IsInteger(representative.GetNumberFmt()) ||
                     tsharp.GetNumberConversion() != representative.GetNumberConversion() ||
@@ -3067,8 +3504,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 continue;
             }
 
-            if (!memory->IsValidGpuMapping(tsharp.Address(), 0) ||
-                !IsKnownFormat(data_fmt, num_fmt)) {
+            if (!tsharp || !memory->IsValidGpuMapping(tsharp.Address(), 0)) {
                 // A temporarily unmapped texture can become resident with
                 // identical descriptor bytes. Retry it on the next draw.
                 set_ok = false;
@@ -3090,7 +3526,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // Same as image_desc.NumBindings(stage), without fetching the T# again.
             const u32 num_bindings =
                 mip_fallback_mode == Shader::MipStorageFallbackMode::DynamicIndex
-                    ? static_cast<u32>(tsharp.last_level - tsharp.base_level + 1)
+                    ? Shader::ImageResource::MipBindings(tsharp.base_level, tsharp.last_level)
                     : 1u;
             const bool proxy_candidate = sample_proxies && num_bindings == 1 &&
                                          !image_desc.needs_native && !image_desc.is_written &&
@@ -3285,10 +3721,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     }
 
     u32 image_info_idx = first_image_idx;
-    u32 image_binding_idx = 0;
+    size_t resource_index = 0;
     for (u32 array_size : image_descriptor_array_sizes) {
-        const auto& desc = *image_bindings[image_binding_idx].second;
-        const bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+        // Slot zero can be a null descriptor. Follow the pipeline layout.
+        const bool is_storage = stage.images[resource_index++].is_written;
         auto& set_write = set_writes[write_index++];
         set_write.dstSet = VK_NULL_HANDLE;
         set_write.dstBinding = binding.unified;
@@ -3299,7 +3735,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         set_write.pImageInfo = &image_infos[image_info_idx];
 
         image_info_idx += array_size;
-        image_binding_idx += array_size;
         binding.unified += array_size;
     }
 
@@ -3674,6 +4109,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         attachment.image_layout = image->backing->state.layout;
         attachment.clear_value = clear_value.color.uint32;
         attachment.is_clear = is_clear;
+        if (probe17.trace && !probe17.temporal && Shader::Tlou2::Enabled() &&
+            image->info.pixel_format==vk::Format::eB10G11R11UfloatPack32 &&
+            (is_clear || probe17.lastTarget!=image->info.guest_address)) {
+            std::fprintf(probe17.trace,"  hdr-attachment addr=%#llx uid=%llu load=%s flags=%#x clear=%08x/%08x\n",
+                (unsigned long long)image->info.guest_address,(unsigned long long)image->image_uid,
+                is_clear?"clear":"load",unsigned(image->flags),col_buf.clear_word0,col_buf.clear_word1);
+        }
 
         if (reduced) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info);

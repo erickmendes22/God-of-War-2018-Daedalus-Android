@@ -47,5 +47,12 @@ int main(void) {
     expect_protected();
     runtime_memory_gpu_protect(guest,5*PAGE,1,1);
     assert(*(volatile unsigned char*)heap==1);
+    // Fences use shared backing publication without changing guest permissions.
+    uint64_t fence=UINT64_C(0xa501dead12345678);
+    uint32_t low=0x31415926;
+    assert(runtime_memory_write_backing(guest+8,&fence,8));
+    assert(__atomic_load_n((uint64_t*)(guest+8),__ATOMIC_ACQUIRE)==fence);
+    assert(runtime_memory_write_backing(guest+8,&low,4));
+    assert(__atomic_load_n((uint64_t*)(guest+8),__ATOMIC_ACQUIRE)==UINT64_C(0xa501dead31415926));
     puts("TLOU2 upload: guest read faults before and after snapshot, split mapping and holes OK");
 }

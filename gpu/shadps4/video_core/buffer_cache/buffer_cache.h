@@ -109,6 +109,15 @@ public:
 
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
+    // Called only by the command processor. Check byte ownership as well
+    // as the page bit, so an adjacent GPU write cannot claim a CPU label.
+    [[nodiscard]] bool HasGpuLabel(VAddr addr) {
+        bool covered = false;
+        gpu_modified_ranges.ForEachInRange(addr, sizeof(u32), [&](VAddr first, VAddr last) {
+            covered |= first <= addr && last >= addr + sizeof(u32);
+        });
+        return covered;
+    }
 
     /// Processes the fault buffer.
     void ProcessFaultBuffer();

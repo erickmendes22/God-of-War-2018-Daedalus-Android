@@ -119,16 +119,16 @@
          const auto* header = reinterpret_cast<const PM4Header*>(ccb.data());
          const u32 type = header->type;
 @@ -895,7 +897,9 @@
- 
-     const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+     std::unique_ptr<u32[]> chain_words;
+     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
      while (!dcb.empty()) {
 -        ProcessCommands();
 +        // Fast empty mailbox check for every packet. The slow path still
 +        // takes the submit mutex and drains before touching shared caches.
 +        if (num_commands.load(std::memory_order_acquire)) [[unlikely]] ProcessCommands();
- 
-         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
-         const u32 type = header->type;
+         // Service newly submitted ASC work between complete graphics packets.
+         // A single notification gives every ready queue a turn, including gfx.
+         if (compute_arrived.load(std::memory_order_relaxed) &&
 @@ -1615,7 +1619,7 @@
      auto base_addr = reinterpret_cast<VAddr>(acb.data());
      size_t acb_size = acb.size_bytes();

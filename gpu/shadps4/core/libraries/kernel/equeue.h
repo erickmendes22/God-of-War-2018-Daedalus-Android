@@ -12,6 +12,7 @@
 
 #include <unordered_map>
 #include "common/rdtsc.h"
+#include "core/libraries/kernel/time.h"
 #include "common/types.h"
 
 namespace Core::Loader {
@@ -118,7 +119,7 @@ struct EqueueEvent {
             auto event_hint_raw = reinterpret_cast<u64>(data);
             auto event_hint = static_cast<OrbisVideoOutEventHint>(event_hint_raw);
             if (event_hint.event_id == event.ident && event.ident != 0xfe) {
-                auto time = Common::FencedRDTSC();
+                auto time = sceKernelReadTsc();
                 auto counter = event_data.count;
                 if (counter != 0xf) {
                     counter++;
@@ -177,7 +178,6 @@ public:
         return false;
     }
 
-    int WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros);
 
     bool EventExists(u64 id, s16 filter);
 

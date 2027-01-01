@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/tlou2_table_limits.h"
 #include <cstdlib>
 #include "gow116_memory.h"
 #include "gow112_offline.h"
@@ -20,6 +21,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "shader_recompiler/tlou2_gpu.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #include <vk_mem_alloc.h>
@@ -465,11 +467,29 @@ bool Instance::CreateDevice() {
     // A compute pipeline has a single stage. Reserve space for all ordinary
     // images and the SSBO/sampler budget before expanding any table.
     const auto& lim = properties.limits;
-    const auto resources = lim.maxPerStageResources > 56u ? lim.maxPerStageResources - 56u : 0u;
+    const auto resources = lim.maxPerStageResources > 96u ? lim.maxPerStageResources - 96u : 0u;
+    if (Shader::Tlou2::Enabled()) {
+        Shader::Tlou2::graphics_tables = Shader::Tlou2::GraphicsTableLimit(
+            lim.maxPerStageDescriptorSampledImages, lim.maxDescriptorSetSampledImages,
+            lim.maxPerStageResources);
+        std::fprintf(stderr, "TLOU2 graphics table limit=%u\n", Shader::Tlou2::graphics_tables);
+    }
     const u32 available = std::min({lim.maxPerStageDescriptorSampledImages,
                                     lim.maxDescriptorSetSampledImages, resources});
-    EmulatorSettings.gow_compute_tables = available > 64u ?
-        std::min(8u, (available - 64u) / 31u) : 0u;
+    EmulatorSettings.gow_compute_tables = available > 96u ?
+        std::min(8u, (available - 96u) / 31u) : 0u;
+    // A compute stage can use up to eight expanded arrays, each replacing
+    // one ordinary image. Only enable storage arrays with real driver support.
+    EmulatorSettings.tlou_storage_tables = Shader::Tlou2::Enabled() &&
+        EmulatorSettings.gow_image_tables && EmulatorSettings.gow_compute_tables &&
+        features.shaderStorageImageArrayDynamicIndexing &&
+        vk12_features.shaderStorageImageArrayNonUniformIndexing &&
+        features.shaderStorageImageWriteWithoutFormat &&
+        std::min(lim.maxPerStageDescriptorStorageImages, lim.maxDescriptorSetStorageImages)
+            >= 96u + 16u * EmulatorSettings.gow_compute_tables;
+    std::fprintf(stderr, "TLOU2 storage tables=%d stage=%u set=%u\n",
+                 int(EmulatorSettings.tlou_storage_tables), lim.maxPerStageDescriptorStorageImages,
+                 lim.maxDescriptorSetStorageImages);
     std::fprintf(stderr, "GOW2018 tables: computeLimit=%u stage=%u set=%u resources=%u\n",
                  EmulatorSettings.gow_compute_tables, lim.maxPerStageDescriptorSampledImages,
                  lim.maxDescriptorSetSampledImages, lim.maxPerStageResources);
@@ -529,6 +549,7 @@ bool Instance::CreateDevice() {
                 .shaderStorageImageWriteWithoutFormat =
                     features.shaderStorageImageWriteWithoutFormat,
                 .shaderSampledImageArrayDynamicIndexing = features.shaderSampledImageArrayDynamicIndexing,
+                .shaderStorageImageArrayDynamicIndexing = EmulatorSettings.tlou_storage_tables,
                 .shaderClipDistance = features.shaderClipDistance,
                 .shaderFloat64 = features.shaderFloat64,
                 .shaderInt64 = features.shaderInt64,
@@ -550,6 +571,7 @@ bool Instance::CreateDevice() {
             .shaderFloat16 = vk12_features.shaderFloat16,
             .shaderInt8 = vk12_features.shaderInt8,
             .shaderSampledImageArrayNonUniformIndexing = vk12_features.shaderSampledImageArrayNonUniformIndexing,
+            .shaderStorageImageArrayNonUniformIndexing = EmulatorSettings.tlou_storage_tables,
             .scalarBlockLayout = vk12_features.scalarBlockLayout,
             .uniformBufferStandardLayout = vk12_features.uniformBufferStandardLayout,
             .separateDepthStencilLayouts = vk12_features.separateDepthStencilLayouts,

@@ -328,7 +328,7 @@ constexpr std::tuple<u32, u32, size_t> ImageSizeMicroTiled(u32 pitch, u32 height
 constexpr std::tuple<u32, u32, size_t> ImageSizeMacroTiled(u32 pitch, u32 height, u32 thickness,
                                                            u32 bpp, u32 num_samples,
                                                            AmdGpu::TileMode tile_mode, u32 mip_n,
-                                                           bool alt) {
+                                                           bool alt, u16* downgraded = nullptr) {
     const auto [pitch_align, height_align] = GetMacroTileExtents(tile_mode, bpp, num_samples, alt);
     ASSERT(pitch_align != 0 && height_align != 0);
     bool downgrade_to_micro = false;
@@ -339,6 +339,7 @@ constexpr std::tuple<u32, u32, size_t> ImageSizeMacroTiled(u32 pitch, u32 height
     }
 
     if (downgrade_to_micro) {
+        if (downgraded && mip_n < 16) *downgraded |= u16(1u << mip_n);
         return ImageSizeMicroTiled(pitch, height, thickness, bpp, num_samples);
     }
 

@@ -13,6 +13,7 @@
 #include "runtime.h"
 #include "guest_cpu.h"
 #include "orb_hook.h"
+#include "tlou2_rope.h"
 #include "cheat_hook.h"
 #include "actor_hook.h"
 #include "damage_hook.h"
@@ -912,7 +913,14 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     image = allocate(round_page(size));
 #else
-    image = runtime_image_map(round_page(size));
+    // Keep the guest solver helper separate from the image and its segments.
+    int rope_page=!cpu_only && getenv("DAEDALUS_TLOU2_GPU") && size>=0x2580f8f &&
+                  size<0x7fff0000 && !getenv("TLOU2_DISABLE_ROPE_GUARD");
+    image = runtime_image_map(round_page(size)+(rope_page ? page_size : 0));
+    if (!image && rope_page) {
+        rope_page=0;
+        image=runtime_image_map(round_page(size));
+    }
     if (!image) fail("TLOU2: no free image range below 2 GiB for audio handles");
     printf("TLOU2: signed 32-bit image %p, %" PRIu64 " bytes\n",(void*)image,size);
 #endif
@@ -995,6 +1003,20 @@ int main(int argc, char **argv) {
         if (check_imports) _exit(missing ? 1 : 0); /* no destructors: GPU threads are running */
     }
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
+#ifndef _WIN32
+    if (rope_page) {
+        char path[4096],id[16]="",ver[16]="";
+        snprintf(path,sizeof(path),"%s/sce_sys/param.sfo",app0 ? app0 : ".");
+        int active=sfo_value(path,"TITLE_ID",id,sizeof(id),NULL) && !strcmp(id,"CUSA07820") &&
+            sfo_value(path,"APP_VER",ver,sizeof(ver),NULL) &&
+            (!strcmp(ver,"01.09") || !strcmp(ver,"1.09")) &&
+            mapped(segments,ns,0x2580d50,0x23f) && tlou_rope_guard(image,size,round_page(size));
+        unsigned char* helper=image+round_page(size);
+        if (active) guest_cpu_code((uintptr_t)helper,page_size);
+        protect(helper,page_size,active ? 5 : 0);
+        fprintf(stderr,"TLOU2 rope CPU guard=%d limit=1000\n",active);
+    }
+#endif
 #if defined(GUEST_CPU_NATIVE)
     /* These hooks write x86-64 machine-code stubs straight into the image (0xe9 jumps), which is
      * only meaningful when the game's code runs on the host CPU. Under the JIT the image is

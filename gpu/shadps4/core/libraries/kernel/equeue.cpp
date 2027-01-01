@@ -173,36 +173,31 @@ bool EqueueInternal::RemoveEvent(u64 id, s16 filter) {
 }
 
 int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKernelUseconds* timo) {
-    if (timo != nullptr && *timo == 0) {
-        // Effectively acts as a poll; only events that have already
-        // arrived at the time of this function call can be received
-        return GetTriggeredEvents(ev, num);
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = timo ? Clock::now() + std::chrono::microseconds(*timo)
+                               : Clock::time_point::max();
+    std::unique_lock lock{m_mutex};
+    for (;;) {
+        // Poll, clear and remove one-shots under the same lock as TriggerEvent.
+        // Timers and graphics events compete for the same wait, including poll.
+        int count = GetTriggeredEvents(ev, num);
+        const auto now = Clock::now();
+        auto wake = deadline;
+        for (auto it = m_small_timers.begin(); it != m_small_timers.end() && count < num;) {
+            const auto& timer = it->second;
+            const auto due = timer.added + timer.interval;
+            if (due <= now) {
+                ev[count++] = timer.event;
+                it = m_small_timers.erase(it);
+            } else {
+                if (due < wake) wake = due;
+                ++it;
+            }
+        }
+        if (count || now >= deadline) return count;
+        if (wake == Clock::time_point::max()) m_cond.wait(lock);
+        else m_cond.wait_until(lock, wake);
     }
-    const auto micros = timo ? *timo : 0u;
-
-    if (HasSmallTimer()) {
-        // If a small timer is set, just wait for it to expire.
-        return WaitForSmallTimer(ev, num, micros);
-    }
-
-    int count = 0;
-
-    const auto predicate = [&] {
-        count = GetTriggeredEvents(ev, num);
-        return count > 0;
-    };
-
-    if (micros == 0) {
-        // Wait indefinitely for events
-        std::unique_lock lock{m_mutex};
-        m_cond.wait(lock, predicate);
-    } else {
-        // Wait up until the timeout value
-        std::unique_lock lock{m_mutex};
-        m_cond.wait_for(lock, std::chrono::microseconds(micros), predicate);
-    }
-
-    return count;
 }
 
 bool EqueueInternal::TriggerEvent(u64 ident, s16 filter, void* trigger_data) {
@@ -270,38 +265,8 @@ bool EqueueInternal::AddSmallTimer(EqueueEvent& ev) {
         std::scoped_lock lock{m_mutex};
         m_small_timers[st.event.ident] = std::move(st);
     }
+    m_cond.notify_all();
     return true;
-}
-
-int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros) {
-    ASSERT(num >= 1);
-
-    auto curr_clock = std::chrono::steady_clock::now();
-    const auto wait_end_us = (micros == 0) ? std::chrono::steady_clock::time_point::max()
-                                           : curr_clock + std::chrono::microseconds{micros};
-    int count = 0;
-    do {
-        curr_clock = std::chrono::steady_clock::now();
-        {
-            std::scoped_lock lock{m_mutex};
-            for (auto it = m_small_timers.begin(); it != m_small_timers.end() && count < num;) {
-                const SmallTimer& st = it->second;
-
-                if (curr_clock - st.added >= st.interval) {
-                    ev[count++] = st.event;
-                    it = m_small_timers.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-
-            if (count > 0)
-                return count;
-        }
-        std::this_thread::yield();
-    } while (curr_clock < wait_end_us);
-
-    return 0;
 }
 
 bool EqueueInternal::EventExists(u64 id, s16 filter) {

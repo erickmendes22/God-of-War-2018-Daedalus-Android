@@ -214,6 +214,16 @@ bool AvPlayerState::Pause() {
 }
 
 // Called inside GAME thread
+bool AvPlayerState::JumpToTime(u64 time) {
+    std::unique_lock lock(m_source_mutex);
+    const auto state = m_current_state.load();
+    if (!m_up_source || (state != AvState::Play && state != AvState::Pause &&
+                         state != AvState::Buffering)) return false;
+    if (!m_up_source->JumpToTime(time)) return false;
+    m_eof_stop_event_sent = false;
+    return true;
+}
+
 bool AvPlayerState::Resume() {
     std::shared_lock lock(m_source_mutex);
     if (m_up_source == nullptr || m_current_state != AvState::Pause) {

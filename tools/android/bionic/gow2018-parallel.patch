@@ -1,23 +1,6 @@
 diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
 --- a/gpu/shadps4/video_core/amdgpu/liverpool.cpp
 +++ b/gpu/shadps4/video_core/amdgpu/liverpool.cpp
-@@ -113,11 +113,12 @@
- }
- 
- void Liverpool::ProcessCommands() {
--    if (num_commands && rasterizer) {
--        rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands); // gow3: commands touch the caches
--    }
--    // Process incoming commands with high priority
-+    // Check inside the loop. A command arriving between two separate
-+    // queue checks must not touch the caches while draws are in flight.
-     while (num_commands) {
-+        if (rasterizer && !rasterizer->DrawPipeIdle()) {
-+            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands);
-+        }
-         Common::UniqueFunction<void> callback{};
-         {
-             std::scoped_lock lk{submit_mutex};
 @@ -299,6 +300,53 @@
  } // namespace
  
@@ -69,9 +52,9 @@ diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_cor
 +    }
 +}
 +
- void SignalEop(const PM4CmdEventWriteEop& eop) {
-     eop.SignalFence(
-         [](void* address, u64 data, u32 num_bytes) {
+ unsigned FenceBytes(DataSelect select) {
+     switch (select) {
+     case DataSelect::Data32Low: return 4;
 @@ -329,11 +377,14 @@
      } else if (Vulkan::DrawPipe::OnStageB() && !Gow3Toggle::Disabled(Gow3Toggle::RecorderFences)) {
          // The draw recording thread does not wait: the Vulkan recording thread signals the
@@ -87,14 +70,6 @@ diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_cor
          SignalEop(eop);
      }
  }
-@@ -554,6 +605,7 @@
-                 YIELD_CE();
-                 RESUME_CE(task);
-             }
-+            task.handle.destroy();
-             break;
-         }
-         default:
 @@ -837,6 +889,18 @@
  
          const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
@@ -114,45 +89,6 @@ diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_cor
  
          switch (type) {
          default:
-@@ -1389,8 +1453,28 @@
-             }
-             case PM4ItOpcode::IndirectBuffer: {
-                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
--                auto task = ProcessGraphics(
--                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
-+                if ((u64(count) + 1) * sizeof(u32) < sizeof(PM4CmdIndirectBuffer) || dcb_depth >= 32) {
-+                    std::fprintf(stderr, "GOW2018 PM4: short or recursive IB depth=%d count=%u\n", dcb_depth, count);
-+                    break;
-+                }
-+                const auto* data = indirect_buffer->Address<const u32>();
-+                const size_t words = indirect_buffer->ib_size.Value();
-+                if (!words) break;
-+                if (!data) {
-+                    std::fprintf(stderr, "GOW2018 PM4: null IB words=%zu\n", words);
-+                    break;
-+                }
-+                // Snapshot at execution, after pending writes, not at top-level submit.
-+                const auto addr = reinterpret_cast<VAddr>(data);
-+                if (rasterizer && !rasterizer->DrawPipeIdle() &&
-+                    !rasterizer->CanReadCommands(addr, words * sizeof(u32))) {
-+                    rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
-+                    rasterizer->WaitDeferredSignals();
-+                }
-+                std::unique_ptr<u32[]> snapshot(new u32[words]);
-+                std::memcpy(snapshot.get(), data, words * sizeof(u32));
-+                auto task = ProcessGraphics({snapshot.get(), words}, {});
-+                task.handle.promise().gfx_words = std::move(snapshot);
-                 // Tasks start suspended: the nested body (and its scan) runs on this resume.
-                 g_dcb_depth = dcb_depth + 1;
-                 RESUME_GFX(task);
-@@ -1400,6 +1484,7 @@
-                     YIELD_GFX();
-                     RESUME_GFX(task);
-                 }
-+                task.handle.destroy();
-                 break;
-             }
-             case PM4ItOpcode::IncrementDeCounter: {
 @@ -1438,7 +1523,7 @@
                  const auto* cond_exec = reinterpret_cast<const PM4CmdCondExec*>(header);
                  if (ShouldSkipCondExec(*cond_exec)) {
@@ -249,14 +185,6 @@ diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_cor
          // Draw predication belongs to the graphics queue; compute queue packets execute as-is.
          packet_predicated = false;
  
-@@ -1562,6 +1699,7 @@
-                 YIELD_ASC(vqid);
-                 RESUME_ASC(task, vqid);
-             }
-+            task.handle.destroy();
-             break;
-         }
-         case PM4ItOpcode::DmaData: {
 @@ -1731,12 +1869,45 @@
              // Generic WAIT_REG_MEM path.
              const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
@@ -303,51 +231,6 @@ diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.cpp b/gpu/shadps4/video_cor
              // gow3: copies deferred to the recording thread precede writes the guest sees, and
              // so do graphics fences deferred to it (the pipe was drained before this packet).
              if (rasterizer) {
-@@ -1824,8 +1995,14 @@
- void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
-     auto& queue = mapped_queues[GfxQueueId];
- 
--    if (EmulatorSettings.IsCopyGpuBuffers()) {
--        std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
-+    std::unique_ptr<u32[]> owned;
-+    if (EmulatorSettings.IsCopyGpuBuffers() && (!dcb.empty() || !ccb.empty())) {
-+        const size_t words = dcb.size() + ccb.size();
-+        owned.reset(new u32[words]);
-+        if (!dcb.empty()) std::memcpy(owned.get(), dcb.data(), dcb.size_bytes());
-+        if (!ccb.empty()) std::memcpy(owned.get() + dcb.size(), ccb.data(), ccb.size_bytes());
-+        dcb = std::span<const u32>{owned.get(), dcb.size()};
-+        ccb = std::span<const u32>{owned.get() + dcb.size(), ccb.size()};
-     }
- 
-     // The copy for the draw preparation workers is made before taking the queue lock, which
-@@ -1841,6 +2018,7 @@
-             draw_prep->Enqueue(seq, std::move(prep_submission));
-         }
-         auto task = ProcessGraphics(dcb, ccb, seq);
-+        task.handle.promise().gfx_words = std::move(owned);
-         queue.submits.emplace(task.handle);
-     }
- 
-diff --git a/gpu/shadps4/video_core/amdgpu/liverpool.h b/gpu/shadps4/video_core/amdgpu/liverpool.h
---- a/gpu/shadps4/video_core/amdgpu/liverpool.h
-+++ b/gpu/shadps4/video_core/amdgpu/liverpool.h
-@@ -15,6 +15,7 @@
- #include <span>
- #include <thread>
- #include <vector>
-+#include <memory>
- #include <queue>
- 
- #include "common/assert.h"
-@@ -202,6 +203,8 @@
- private:
-     struct Task {
-         struct promise_type {
-+            // Submission data must survive queue offset resets and coroutine suspension.
-+            std::unique_ptr<u32[]> gfx_words;
-             auto get_return_object() {
-                 Task task{};
-                 task.handle = std::coroutine_handle<promise_type>::from_promise(*this);
 diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
 --- a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
 +++ b/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp
@@ -1219,15 +1102,16 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shad
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -58,6 +58,7 @@
-     // Keep detailed bindings bounded, then follow fixed landmarks for 90 flips.
+     }
      void BeginSequence() {
+         std::fflush(trace);
          temporal=true;
 +        GowGraphicsLog::TraceStop();
          std::fprintf(trace,"sequence start event=%u grids=%u\n",event,count);
      }
      void Poll(Scheduler& scheduler) {
 @@ -67,6 +68,7 @@
-         if (trace && (flip >= start+92 || event >= 500000)) {
+         if (trace && (flip >= start+6 || event >= 500000 || timed_out)) {
              std::fprintf(trace,"end events=%u grids=%u flips=%llu\n",event,count,
                           (unsigned long long)(flip-start));
 +            GowGraphicsLog::TraceStop();
@@ -1241,6 +1125,8 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shad
 +        GowGraphicsLog::TraceStart(trace);
          std::fprintf(stderr,"GOW2018 capture: started at flip %llu\n",(unsigned long long)start);
          std::fprintf(trace,"96x54 grid, native little-endian Vulkan texels, mip=0 layer=0. Event order is GPU command order.\n");
+         // A partial trace must remain exportable if the game stops mid-frame.
+         std::fflush(trace);
      }
 @@ -433,9 +436,8 @@
      }
@@ -1385,10 +1271,10 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shad
 +                return fmt::format("after 3961879c #{}", p->FillIndex());
 +            });
 +    }
-     if (probe17.trace) ProbePass(pipeline, false, false);
-     DebugState.IncDispatch();
-
-@@ -1994,18 +2046,30 @@
+     // The R33 capture shows stale packed output while the paired history advances.
+     // Only mirror the known full-screen, unpredicated dual-output resolve.
+     if (cs.pgm_hash == Shader::Tlou2::ResolveHash && Shader::Tlou2::Enabled() &&
+@@ -1994,19 +2046,31 @@
 
      scheduler.EndRendering();
      if (probe17.trace) ProbePass(pipeline, true, true);
@@ -1409,7 +1295,8 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp b/gpu/shad
      scheduler.Record([=, this](vk::CommandBuffer cmdbuf) {
          cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
          predication.BeginDraw(cmdbuf, std::nullopt, pred.predicated, predicate_state);
-         cmdbuf.dispatchIndirect(args, args_offset);
+         if (checked) cmdbuf.dispatch(groups[0], groups[1], groups[2]);
+         else cmdbuf.dispatchIndirect(args, args_offset);
          predication.EndDraw(cmdbuf, std::nullopt, pred.predicated, predicate_state);
      });
 +    if (detail49) detail49->Close();
@@ -2385,7 +2272,9 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadp
 
      ImGui::Core::TextureManager::Submit();
 +    const auto ready = sample_submit ? SubmitClock::now() : submit_start;
+     ++TlouProgress::submitted;
      auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+     ++TlouProgress::returned;
 -    lk.unlock();
 -    if (submit_result != vk::Result::eSuccess) {
 -        std::fprintf(stderr,"TLOU2 queue failure tick=%llu result=%d\n",

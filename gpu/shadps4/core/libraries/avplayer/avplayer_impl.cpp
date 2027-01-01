@@ -153,6 +153,10 @@ s32 AvPlayer::Start() {
     return ORBIS_OK;
 }
 
+s32 AvPlayer::JumpToTime(u64 time) {
+    return m_state && m_state->JumpToTime(time) ? ORBIS_OK : ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;
+}
+
 s32 AvPlayer::Pause() {
     if (m_state == nullptr || !m_state->Pause()) {
         return ORBIS_AVPLAYER_ERROR_OPERATION_FAILED;

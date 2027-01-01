@@ -687,6 +687,12 @@ void GcnDecodeContext::decodeInstructionSMRD(u32 hexInstruction) {
     u32 op = bit::extract(hexInstruction, 26, 22);
 
     m_instruction.opcode = static_cast<Opcode>(op + static_cast<u32>(OpcodeMap::OP_MAP_SMRD));
+    // Cache invalidations have no scalar operands or literal extension.
+    if (m_instruction.opcode == Opcode::S_DCACHE_INV ||
+        m_instruction.opcode == Opcode::S_DCACHE_INV_VOL) {
+        m_instruction.src_count = m_instruction.dst_count = 0;
+        return;
+    }
 
     m_instruction.src[0].field = OperandField::ScalarGPR;
     m_instruction.src[0].code = sbase;

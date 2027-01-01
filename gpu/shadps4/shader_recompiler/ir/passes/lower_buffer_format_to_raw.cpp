@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <cstdio>
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -189,6 +191,35 @@ static void StoreBufferFormat(IR::IREmitter& ir, const IR::Value handle, const I
     }
 }
 
+// Match the pack/unpack operations below, after GCN format remapping.
+// A value may name a valid image format without being a usable buffer format.
+static constexpr bool SupportsBufferFormat(AmdGpu::DataFormat data, AmdGpu::NumberFormat num) {
+    using D = AmdGpu::DataFormat;
+    using N = AmdGpu::NumberFormat;
+    const bool integer = num == N::Uint || num == N::Sint;
+    const bool normalized = num == N::Unorm || num == N::Snorm;
+    switch (data) {
+    case D::Format8:
+    case D::Format8_8:
+    case D::Format8_8_8_8:
+    case D::Format2_10_10_10:
+        return integer || normalized;
+    case D::Format16:
+    case D::Format16_16:
+    case D::Format16_16_16_16:
+        return integer || normalized || num == N::Float;
+    case D::Format10_11_11:
+        return num == N::Float;
+    case D::Format32:
+    case D::Format32_32:
+    case D::Format32_32_32:
+    case D::Format32_32_32_32:
+        return integer || num == N::Float;
+    default:
+        return false;
+    }
+}
+
 static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) {
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
     const auto flags = inst.Flags<IR::BufferInstInfo>();
@@ -198,22 +229,20 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
     const auto is_inst_typed = flags.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
     const auto data_format =
         is_inst_typed ? AmdGpu::RemapDataFormat(flags.inst_data_fmt.Value()) : buffer.GetDataFmt();
-    const auto format_info = FormatInfo{
-        .data_format = data_format,
-        .num_format = is_inst_typed
-                          ? AmdGpu::RemapNumberFormat(flags.inst_num_fmt.Value(), data_format)
-                          : buffer.GetNumberFmt(),
-        .swizzle = is_inst_typed
-                       ? AmdGpu::RemapSwizzle(flags.inst_data_fmt.Value(), AmdGpu::IdentityMapping)
-                       : buffer.DstSelect(),
-        .num_conversion = is_inst_typed ? AmdGpu::MapNumberConversion(flags.inst_num_fmt.Value(),
-                                                                      flags.inst_data_fmt.Value())
-                                        : buffer.GetNumberConversion(),
-        .num_components = AmdGpu::NumComponents(data_format),
-    };
-
-    if (data_format == AmdGpu::DataFormat::FormatInvalid) {
-        LOG_WARNING(Render_Recompiler, "Skipping lowering for null buffer sharp");
+    const auto number_format = is_inst_typed
+        ? AmdGpu::RemapNumberFormat(flags.inst_num_fmt.Value(), data_format)
+        : buffer.GetNumberFmt();
+    // Reject before swizzle, component count or conversion. Keep valid typed
+    // instructions even if the underlying untyped descriptor has format zero.
+    if (!SupportsBufferFormat(data_format, number_format)) {
+        static std::atomic_uint null_reports{}, bad_reports{};
+        const bool empty = data_format == AmdGpu::DataFormat::FormatInvalid;
+        auto& counter = empty ? null_reports : bad_reports;
+        if (counter.fetch_add(1, std::memory_order_relaxed) < (empty ? 4u : 24u)) {
+            std::fprintf(stderr, "TLOU2 buffer format fallback shader=%#llx binding=%u data=%u num=%u typed=%u store=%u\n",
+                         (unsigned long long)info.pgm_hash, inst.Arg(0).U32(), u32(data_format),
+                         u32(number_format), u32(is_inst_typed), u32(IsBufferFormatStore(inst)));
+        }
         if (IsBufferFormatLoad(inst)) {
             inst.ReplaceUsesWithAndRemove(
                 ir.CompositeConstruct(ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(0.f)));
@@ -222,6 +251,18 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
         }
         return;
     }
+
+    const auto format_info = FormatInfo{
+        .data_format = data_format,
+        .num_format = number_format,
+        .swizzle = is_inst_typed
+                       ? AmdGpu::RemapSwizzle(flags.inst_data_fmt.Value(), AmdGpu::IdentityMapping)
+                       : buffer.DstSelect(),
+        .num_conversion = is_inst_typed ? AmdGpu::MapNumberConversion(flags.inst_num_fmt.Value(),
+                                                                      flags.inst_data_fmt.Value())
+                                        : buffer.GetNumberConversion(),
+        .num_components = AmdGpu::NumComponents(data_format),
+    };
 
     if (IsBufferFormatLoad(inst)) {
         const auto interpreted =

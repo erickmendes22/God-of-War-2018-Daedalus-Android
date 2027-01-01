@@ -190,7 +190,7 @@ void ImageInfo::UpdateSize() {
             if (AmdGpu::IsMacroTiled(array_mode)) {
                 ASSERT(!props.is_block);
                 std::tie(mip_info.pitch, mip_info.height, mip_info.size) = ImageSizeMacroTiled(
-                    mip_w, mip_h, thickness, num_bits, num_samples, tile_mode, mip, alt_tile);
+                    mip_w, mip_h, thickness, num_bits, num_samples, tile_mode, mip, alt_tile, &micro_tiled_mips);
             } else {
                 std::tie(mip_info.pitch, mip_info.height, mip_info.size) =
                     ImageSizeMicroTiled(mip_w, mip_h, thickness, num_bits, num_samples);
@@ -211,9 +211,11 @@ s32 ImageInfo::MipOf(const ImageInfo& info) const {
         return -1;
     }
 
-    if (info.array_mode != array_mode) {
-        return -1;
-    }
+    // A sublevel may have been downgraded to thin microtiles by the layout calculator.
+    const bool same_layout = info.array_mode == array_mode;
+    if (!same_layout && !(Shader::Tlou2::Enabled() &&
+        array_mode == AmdGpu::ArrayMode::Array1DTiledThin1 && AmdGpu::IsMacroTiled(info.array_mode) &&
+        AmdGpu::GetMicroTileThickness(info.array_mode) == 1)) return -1;
 
     // Currently we expect only one level to be copied.
     if (resources.levels != 1) {
@@ -232,7 +234,8 @@ s32 ImageInfo::MipOf(const ImageInfo& info) const {
         const u32 slice_size = mip_size / info.resources.layers;
         if (guest_address >= mip_base && guest_address < mip_end &&
             (guest_address - mip_base) % slice_size == 0 &&
-            (pitch >> this_dim) == (mip_pitch >> info_dim)) {
+            (pitch >> this_dim) == (mip_pitch >> info_dim) &&
+            (same_layout || (m > 0 && ((info.micro_tiled_mips >> m) & 1)))) {
             mip = m;
             break;
         }

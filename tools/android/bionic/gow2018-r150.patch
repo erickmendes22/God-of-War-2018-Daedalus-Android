@@ -2,7 +2,7 @@ diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp b/gpu/shadp
 index a010a30..b74611e 100644
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
-@@ -661,7 +661,16 @@ void Scheduler::SubmitExecution(SubmitInfo& info, std::source_location caller) {
+@@ -661,8 +661,17 @@ void Scheduler::SubmitExecution(SubmitInfo& info, std::source_location caller) {
          trace140.copied = std::chrono::duration_cast<Ns>(copied.time_since_epoch()).count();
      }
      Gow140::Checked(trace140, [&] {
@@ -18,6 +18,7 @@ index a010a30..b74611e 100644
 +        }
 +        return result150;
      });
+     ++TlouProgress::returned;
      const auto after141 = trace141 ? SubmitClock::now() : submit_start;
      lk.unlock();
 diff --git a/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp b/gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp

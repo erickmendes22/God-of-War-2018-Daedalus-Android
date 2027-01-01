@@ -303,19 +303,21 @@ index 2f593b6..611120b 100644
      const vk::Semaphore timeline = work_semaphore.Handle();
      info.AddSignal(timeline, signal_value);
 
-@@ -631,7 +643,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -631,8 +643,8 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
      };
 
      ImGui::Core::TextureManager::Submit();
 -    const auto ready = sample_submit ? SubmitClock::now() : submit_start;
 +    const auto ready = trace141 ? SubmitClock::now() : submit_start;
+     ++TlouProgress::submitted;
      const auto queue140 = instance.GetGraphicsQueue();
      Gow140::Entry trace140{"draw", reinterpret_cast<uintptr_t>(static_cast<VkQueue>(queue140)),
                             signal_value - 1, signal_value, work_semaphore.KnownGpuTick()};
-@@ -644,10 +656,21 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -644,11 +656,22 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
      Gow140::Checked(trace140, [&] {
          return queue140.submit(submit_info, info.fence);
      });
+     ++TlouProgress::returned;
 +    const auto after141 = trace141 ? SubmitClock::now() : submit_start;
 +    lk.unlock();
 +    if (trace141) {

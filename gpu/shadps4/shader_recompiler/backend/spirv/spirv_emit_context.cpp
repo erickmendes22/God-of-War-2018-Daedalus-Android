@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/tlou2_gpu.h"
 #include "shader_recompiler/gow_image_caps.h"
 #include "common/assert.h"
 #include "common/div_ceil.h"
@@ -234,25 +235,31 @@ Id EmitContext::GetBufferSize(const u32 sharp_idx) {
 }
 
 void EmitContext::DefineBufferProperties() {
-    if (!profile.needs_buffer_offsets) {
-        return;
-    }
+    // TLOU2 packs U16 particle lists at byte offsets 0 and 2 even on
+    // devices with four-byte SSBO alignment (Boboetto a1903eef).
+    const bool narrow_only = !profile.needs_buffer_offsets;
+    if (narrow_only && !Shader::Tlou2::Enabled()) return;
     for (u32 i = 0; i < buffers.size(); i++) {
         auto& buffer = buffers[i];
         const auto& desc = info.buffers[i];
+        if (narrow_only && !True(desc.used_types & (IR::Type::U8 | IR::Type::U16))) continue;
         const u32 binding = buffer.binding;
         if (buffer.buffer_type != BufferType::Guest) {
             continue;
         }
 
-        const u32 half = PushData::BufOffsetIndex + (binding >> 4);
-        const u32 comp = (binding & 0xf) >> 2;
-        const u32 offset = (binding & 0x3) << 3;
+        // An unsupported aggregate layout is rejected in BindResources before submission.
+        if (binding >= PushData::OffsetCapacity(profile.packed_buffer_offsets)) continue;
+        const u32 bits = PushData::OffsetBits(profile.packed_buffer_offsets);
+        const u32 bit = binding * bits;
+        const u32 half = PushData::BufOffsetIndex + bit / 128;
+        const u32 comp = (bit / 32) % 4;
+        const u32 offset = bit % 32;
         const Id ptr{OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]),
                                    push_data_block, ConstU32(half), ConstU32(comp))};
         const Id value{OpLoad(U32[1], ptr)};
 
-        const Id buf_offset{OpBitFieldUExtract(U32[1], value, ConstU32(offset), ConstU32(8U))};
+        const Id buf_offset{OpBitFieldUExtract(U32[1], value, ConstU32(offset), ConstU32(bits))};
         Name(buf_offset, fmt::format("buf{}_off", binding));
         buffer.Offset(PointerSize::B8) = buf_offset;
 
@@ -261,6 +268,7 @@ void EmitContext::DefineBufferProperties() {
             Name(buf_word_offset, fmt::format("buf{}_word_off", binding));
             buffer.Offset(PointerSize::B16) = buf_word_offset;
         }
+        if (narrow_only) continue;
         if (True(desc.used_types & IR::Type::U32)) {
             const Id buf_dword_offset{OpShiftRightLogical(U32[1], buf_offset, ConstU32(2U))};
             Name(buf_dword_offset, fmt::format("buf{}_dword_off", binding));

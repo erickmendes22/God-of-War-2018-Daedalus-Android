@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "common/thread.h"
 #include "gow3_overlay.h"
+#include "shader_recompiler/tlou2_table_limits.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/gow_image_caps.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -37,12 +38,12 @@ namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
 // Cached SPIR-V and descriptor layouts depend on the active Vulkan paths.
 static u32 GowShaderVersion() {
-    return (EmulatorSettings.gow_image_tables ? 124u + 4u * EmulatorSettings.gow_compute_tables : 120u) +
-           u32(EmulatorSettings.IsDirectMemoryAccessEnabled()) +
+    return (EmulatorSettings.gow_image_tables ? 200u + 4u * EmulatorSettings.gow_compute_tables : 196u) +
+           1024u * Shader::Tlou2::graphics_tables + 64u * u32(EmulatorSettings.tlou_storage_tables) + u32(EmulatorSettings.IsDirectMemoryAccessEnabled()) +
            2u * u32(Shader::gow_r64_image_atomics);
 }
-static constexpr u32 ShaderMetaVersion = 10u; // gow3: ImageResource::needs_native
-static constexpr u32 PipelineKeyVersion = 11u; // gow3: Info layout (ImageResource::needs_native)
+static constexpr u32 ShaderMetaVersion = 44u; // TLOU2 cube table selection
+static constexpr u32 PipelineKeyVersion = 14u; // gow3: Info layout (ImageResource::needs_native)
 } // namespace Serialization
 
 namespace Vulkan {

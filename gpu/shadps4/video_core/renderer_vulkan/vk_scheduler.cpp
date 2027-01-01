@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #endif
 #include <functional>
+#include "video_core/tlou2_progress.h"
 
 #include "gow3_copy.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -577,7 +578,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     };
 
     ImGui::Core::TextureManager::Submit();
+    ++TlouProgress::submitted;
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
+    ++TlouProgress::returned;
     lk.unlock();
     if (submit_result != vk::Result::eSuccess) {
         std::fprintf(stderr,"TLOU2 queue failure tick=%llu result=%d\n",

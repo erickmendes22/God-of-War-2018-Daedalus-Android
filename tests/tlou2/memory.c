@@ -28,7 +28,7 @@ int main(int argc, char **argv) {
     r[1].value=256;
     assert(!retail_budget((unsigned char*)data,&seg,1,r,2,0,neo));
     assert(runtime_memory_configure_retail(0,1,0)<0);
-    assert(neo_mode()==neo && !base_console());
+    assert(neo_mode()==(argc==4 ? 0 : neo) && !base_console());
     const unsigned expected[]={4850,4978,5362,5618};
     assert(direct_size()==expected[2*neo+ext]*ORBIS_MIB);
     assert(runtime_memory_resolve("aNz11fnnzi4#libkernel")== (uintptr_t)available_flex);

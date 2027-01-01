@@ -32,6 +32,7 @@ public:
     bool IsActive();
     u64 CurrentTime();
     s32 Stop();
+    s32 JumpToTime(u64 time);
     bool SetLooping(bool is_looping);
 
 private:

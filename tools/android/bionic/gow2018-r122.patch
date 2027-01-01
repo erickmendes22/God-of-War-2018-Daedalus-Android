@@ -69,7 +69,7 @@
      if (probe17.trace) ProbePass(pipeline, true, true);
      if (auto* p = GpuProfiler::Get(); p && p->Sampling()) {
          const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
-@@ -2158,12 +2159,16 @@
+@@ -2158,13 +2159,17 @@
      const vk::Pipeline handle = pipeline->Handle();
      const vk::Buffer args = buffer->Handle();
      const u64 args_offset = base;
@@ -85,7 +85,8 @@
 -        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
 +        if (bind122) cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
          predication.BeginDraw(cmdbuf, std::nullopt, pred.predicated, predicate_state);
-         cmdbuf.dispatchIndirect(args, args_offset);
+         if (checked) cmdbuf.dispatch(groups[0], groups[1], groups[2]);
+         else cmdbuf.dispatchIndirect(args, args_offset);
          predication.EndDraw(cmdbuf, std::nullopt, pred.predicated, predicate_state);
 --- a/gpu/shadps4/video_core/renderer_vulkan/gow2018_fsr.inc
 +++ b/gpu/shadps4/video_core/renderer_vulkan/gow2018_fsr.inc
@@ -181,10 +182,13 @@
              cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, writes);
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
-@@ -4,4 +4,5 @@
+@@ -4,7 +4,8 @@
  #include <boost/container/small_vector.hpp>
  #include "gow3_toggles.h"
 +#include "gow125_copy.h"
+ #include "video_core/renderer_vulkan/image_copy_plan.h"
+ #include <atomic>
+ #include <cstdio>
  #include "video_core/buffer_cache/buffer.h"
  #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 @@ -137,6 +138,15 @@

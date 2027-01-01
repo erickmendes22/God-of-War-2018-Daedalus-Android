@@ -81,6 +81,7 @@ struct ImageInfo {
         u32 height;
         u32 offset;
     };
+    u16 micro_tiled_mips{};
     std::array<MipInfo, 16> mips_layout;
     VAddr guest_address{};
     u32 guest_size{};

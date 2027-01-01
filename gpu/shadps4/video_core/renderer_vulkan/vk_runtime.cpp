@@ -3,6 +3,9 @@
 
 #include <boost/container/small_vector.hpp>
 #include "gow3_toggles.h"
+#include "video_core/renderer_vulkan/image_copy_plan.h"
+#include <atomic>
+#include <cstdio>
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -415,29 +418,55 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
-void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
-                                  const VideoCore::Buffer* buffer, u64 offset) {
-    const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
-    const u32 num_layers = std::min(src->info.resources.layers, dst->info.resources.layers);
-    ASSERT(src->info.resources.layers == dst->info.resources.layers && num_mips == 1);
-
+void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst) {
+    const auto shape = [](const VideoCore::Image* img) {
+        const auto& i = img->info;
+        return ImageCopyPlan::Shape{u32(i.size.width), u32(i.size.height), u32(i.size.depth),
+            u32(i.resources.layers), u32(i.resources.levels), i.type == AmdGpu::ImageType::Color3D};
+    };
+    const auto bytes = [](vk::Format format) -> u32 {
+        if (format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint)
+            return 4; // Depth aspect only.
+        if (format == vk::Format::eD16UnormS8Uint) return 2;
+        return vk::blockSize(format);
+    };
+    const auto a = shape(src), b = shape(dst);
+    boost::container::small_vector<vk::BufferImageCopy, 8> downloads, uploads;
+    const auto src_bytes = bytes(src->info.pixel_format), dst_bytes = bytes(dst->info.pixel_format);
+    if (src_bytes != dst_bytes || src->info.props.is_block || dst->info.props.is_block) {
+        LOG_ERROR(Render_Vulkan, "Unsupported depth reinterpretation {} to {}",
+                  vk::to_string(src->info.pixel_format), vk::to_string(dst->info.pixel_format));
+        return;
+    }
+    const auto copy_size = ImageCopyPlan::Plan(a, b, src_bytes, [&](u32 mip, auto r) {
+        auto region = [&](VideoCore::Image* image, bool volume) {
+            return vk::BufferImageCopy{
+                .bufferOffset = r.offset,
+                .imageSubresource = {image->aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                                     mip, 0, volume ? 1u : r.slices},
+                .imageExtent = {r.width, r.height, volume ? r.slices : 1u},
+            };
+        };
+        downloads.push_back(region(src, a.volume));
+        uploads.push_back(region(dst, b.volume));
+    });
+    if (!copy_size || copy_size > UINT32_MAX) {
+        LOG_ERROR(Render_Vulkan, "Invalid depth copy size {}", copy_size);
+        return;
+    }
+    if (a.layers != b.layers || downloads.size() > 1 || a.volume != b.volume) {
+        static std::atomic_uint reports{};
+        if (reports.fetch_add(1, std::memory_order_relaxed) < 16)
+            std::fprintf(stderr,"TLOU2 depth copy mips=%zu layers=%u/%u depth=%u/%u bytes=%llu\n",
+                         downloads.size(),a.layers,b.layers,a.depth,b.depth,(unsigned long long)copy_size);
+    }
     SetBackingSamples(dst, dst->info.num_samples, false);
     SetBackingSamples(src, src->info.num_samples);
-
-    vk::BufferImageCopy buffer_copy = {
-        .bufferOffset = offset,
-        .bufferRowLength = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource{
-            .aspectMask = src->aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
-            .mipLevel = 0u,
-            .baseArrayLayer = 0,
-            .layerCount = num_layers,
-        },
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {src->info.size.width, src->info.size.height, src->info.size.depth},
-    };
-    const auto copy_size = BufferImageCopySize(buffer_copy, src->info.pixel_format);
+    const auto ref = staging_pool.Request(copy_size, VideoCore::MemoryType::DeviceLocal, 16);
+    const auto* buffer = ref.buffer;
+    const auto offset = ref.offset;
+    for (auto& r : downloads) r.bufferOffset += offset;
+    for (auto& r : uploads) r.bufferOffset += offset;
 
     scheduler.EndRendering();
 
@@ -451,13 +480,10 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
         FlushBarriers();
     }
 
-    const auto download_copy = buffer_copy;
-    buffer_copy.imageSubresource.aspectMask = dst->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
-                      handle = buffer->Handle(), download_copy,
-                      upload_copy = buffer_copy](vk::CommandBuffer cmdbuf) {
-        cmdbuf.copyImageToBuffer(src_image, vk::ImageLayout::eTransferSrcOptimal, handle,
-                                 download_copy);
+                      handle = buffer->Handle(), downloads = std::move(downloads),
+                      uploads = std::move(uploads)](vk::CommandBuffer cmdbuf) {
+        cmdbuf.copyImageToBuffer(src_image, vk::ImageLayout::eTransferSrcOptimal, handle, downloads);
         const vk::MemoryBarrier2 post_copy_barrier = {
             .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
             .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -470,7 +496,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
             .pMemoryBarriers = &post_copy_barrier,
         });
         cmdbuf.copyBufferToImage(handle, dst_image, vk::ImageLayout::eTransferDstOptimal,
-                                 upload_copy);
+                                 uploads);
     });
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
@@ -538,10 +564,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
             CopyImage(src, dst);
         } else {
             // Perform depth from/to color copy using the intermediate copy buffer.
-            static constexpr size_t COPY_BUFFER_SIZE = 128_MB;
-            const auto copy_ref =
-                staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
-            CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
+            CopyImageWithBuffer(src, dst);
         }
     } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
                dst->info.props.is_depth) {

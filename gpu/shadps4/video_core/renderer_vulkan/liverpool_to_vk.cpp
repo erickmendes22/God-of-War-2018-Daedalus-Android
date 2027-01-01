@@ -787,6 +787,9 @@ static auto surface_format_table = []() constexpr {
 }();
 
 vk::Format TrySurfaceFormat(AmdGpu::DataFormat data_format, AmdGpu::NumberFormat num_format) {
+    if (u32(data_format) >= (1u << amd_gpu_data_format_bit_size) ||
+        u32(num_format) >= (1u << amd_gpu_number_format_bit_size))
+        return vk::Format::eUndefined;
     return surface_format_table[GetSurfaceFormatTableIndex(data_format, num_format)];
 }
 

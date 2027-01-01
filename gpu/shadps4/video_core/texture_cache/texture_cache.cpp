@@ -12,6 +12,7 @@
 #include "common/scope_exit.h"
 #include "shader_recompiler/tlou2_gpu.h"
 #include "video_core/texture_cache/tlou2_htile.h"
+#include "video_core/texture_cache/tile.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -223,6 +224,26 @@ void TextureCache::ReportImageCreates() {
 
 // gow3: every copy is recorded first and the GPU is waited for once. A wait per image (as
 // before) left the GPU mostly idle in God of War III's gameplay, at about 2 FPS.
+// Called on the command processor before enqueuing a guest-visible fence.
+// Leave the staging pool on its owner thread. CPU faults can cancel or
+// retire entries during Wait; RetireReadbacks rechecks validity afterwards.
+void TextureCache::PublishFenceReadbacks() {
+    if (!deferred_readbacks || !has_pending_readbacks.load(std::memory_order_acquire)) return;
+    u64 tick;
+    {
+        std::scoped_lock lock{readback_mutex};
+        tick = pending_readbacks.LastValidTick();
+    }
+    if (!tick) return;
+    if (!scheduler.IsFree(tick)) scheduler.Wait(tick);
+    std::scoped_lock lock{readback_mutex};
+    RetireReadbacks();
+    static unsigned reports{};
+    if (reports++ < 12)
+        std::fprintf(stderr, "TLOU2 fence readback tick=%llu pending=%llu\n",
+                     (unsigned long long)tick, (unsigned long long)pending_readbacks.Bytes());
+}
+
 void TextureCache::ProcessDownloadImages() {
     if (Vulkan::WaitDiagnostics::Enabled()) {
         ReportImageCreates();
@@ -748,10 +769,41 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     const bool safe_to_delete = !keep &&
         scheduler.CurrentTick() - cache_image.tick_accessed_last > NumFramesBeforeRemoval;
 
+    if (tlou && Shader::Tlou2::SurfacePaddingAlias(image_info, cache_image.info)) {
+        // If another candidate was already selected, keep its tracked extent.
+        return {merged_image_id ? merged_image_id : cache_image_id, -1, -1};
+    }
+
     if (tlou && image_info.guest_address == cache_image.info.guest_address &&
         Shader::Tlou2::SeparateAllocation(image_info, cache_image.info)) {
         if (safe_to_delete) FreeImage(cache_image_id);
         return {merged_image_id, -1, -1};
+    }
+
+    // A single thin, contiguous 2D color attachment may address a Z slice
+    // of an existing 3D target. Never reinterpret thick tiles or sampled arrays.
+    const auto& volume = cache_image.info;
+    if (tlou && !merged_image_id && binding == BindingType::RenderTarget &&
+        volume.props.is_volume && image_info.type == AmdGpu::ImageType::Color2D &&
+        !image_info.props.is_depth && !volume.props.is_depth && !volume.props.is_block &&
+        !image_info.props.is_block && image_info.resources.layers == 1 &&
+        image_info.resources.levels == 1 && volume.resources.levels == 1 &&
+        volume.num_samples == 1 && image_info.num_samples == 1 &&
+        image_info.size.width == volume.size.width && image_info.size.height == volume.size.height &&
+        image_info.pitch == volume.pitch && image_info.pixel_format == volume.pixel_format &&
+        image_info.array_mode == volume.array_mode && image_info.bank_swizzle == volume.bank_swizzle &&
+        image_info.tile_mode == volume.tile_mode && image_info.alt_tile == volume.alt_tile &&
+        AmdGpu::GetMicroTileThickness(volume.array_mode) == 1 &&
+        volume.size.depth > 1 && image_info.guest_address >= volume.guest_address &&
+        image_info.guest_size && u64(image_info.guest_size) * volume.size.depth == volume.guest_size) {
+        const auto delta = image_info.guest_address - volume.guest_address;
+        if (delta < volume.guest_size && delta % image_info.guest_size == 0) {
+            const int z = int(delta / image_info.guest_size);
+            static unsigned reports{};
+            if (reports++ < 12) std::fprintf(stderr,"TLOU2 volume attachment slice=%d depth=%u\n",
+                                             z, u32(volume.size.depth));
+            return {cache_image_id, 0, z};
+        }
     }
 
     // Equal address
@@ -830,13 +882,24 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             cache_image.info.resources.levels == 1 && image_info.resources.layers == 1 &&
             cache_image.info.resources.layers == 1;
 
+        // Also check the reverse order. A bigger cache entry alone does not
+        // establish compatibility for a fresh allocation at an old address.
+        if (tlou && a.type == b.type && a.size == b.size && a.pixel_format == b.pixel_format &&
+            a.resources.layers == b.resources.layers && a.resources.levels == b.resources.levels &&
+            (a.tile_mode != b.tile_mode || a.pitch != b.pitch || a.num_samples != b.num_samples ||
+             a.bank_swizzle != b.bank_swizzle || a.alt_tile != b.alt_tile)) {
+            if (safe_to_delete && cache_image_id != merged_image_id) FreeImage(cache_image_id);
+            return {merged_image_id, -1, -1};
+        }
+
         // Size and resources are less than or equal, use image view.
         if (image_info.pixel_format != cache_image.info.pixel_format ||
             image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only) {
             auto result_id = merged_image_id ? merged_image_id : cache_image_id;
             const auto& result_image = slot_images[result_id];
             const bool is_compatible =
-                IsVulkanFormatCompatible(result_image.info.pixel_format, image_info.pixel_format);
+                IsVulkanFormatCompatible(result_image.info.pixel_format, image_info.pixel_format) &&
+                (!tlou || IsViewTypeCompatible(image_info.type, result_image.info.type));
             return {is_compatible ? result_id : ImageId{}, -1, -1};
         }
 
@@ -852,6 +915,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             if (safe_to_delete) {
                 FreeImage(cache_image_id);
             }
+            return {merged_image_id, -1, -1};
+        }
+
+        // The same pool address can be recycled for a larger allocation without
+        // increasing the number of mips or layers. Matching padded surfaces were
+        // handled above. Do not reinterpret incompatible pixels or retire live work.
+        if (tlou) {
+            static std::atomic<unsigned> splits{};
+            if (splits.fetch_add(1, std::memory_order_relaxed) < 32) {
+                std::fprintf(stderr, "TLOU2 surface split old=%#x new=%#x oldExtent=%ux%u newExtent=%ux%u tile=%u binding=%u safe=%d\n",
+                    cache_image.info.guest_size, image_info.guest_size, b.size.width, b.size.height,
+                    a.size.width, a.size.height, unsigned(a.tile_mode), unsigned(binding), safe_to_delete);
+            }
+            if (safe_to_delete && cache_image_id != merged_image_id) FreeImage(cache_image_id);
             return {merged_image_id, -1, -1};
         }
 
@@ -1071,6 +1148,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     };
     if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
         cached.address == info.guest_address &&
+        (!Shader::Tlou2::Enabled() ||
+         (cached.pitch == info.pitch && cached.samples == info.num_samples &&
+          cached.bits == info.num_bits && cached.tile == info.tile_mode &&
+          cached.swizzle == info.bank_swizzle && cached.alt == info.alt_tile &&
+          cached.pow2 == bool(info.props.is_pow2))) &&
+        (!Shader::Tlou2::Enabled() || !cached.surface_alias ||
+         (IsLiveImage(cached.image_id, cached.cached_uid) &&
+          Shader::Tlou2::SurfacePaddingAlias(info, slot_images[cached.image_id].info))) &&
         cached.size == info.guest_size && cached.extent == info.size &&
         cached.format == info.pixel_format && cached.type == info.type &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
@@ -1094,6 +1179,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 
     ImageId image_id{};
 
+    ImageId surface_alias{};
     // Check for a perfect match first
     for (const auto& cache_id : image_ids) {
         auto& cache_image = slot_images[cache_id];
@@ -1101,8 +1187,19 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             continue;
         }
         if (cache_image.info.guest_size != info.guest_size) {
+            if (Shader::Tlou2::Enabled() &&
+                Shader::Tlou2::SurfacePaddingAlias(info, cache_image.info)) {
+                surface_alias = cache_id;
+            }
             continue;
         }
+        if (Shader::Tlou2::Enabled() &&
+            (cache_image.info.pitch != info.pitch || cache_image.info.tile_mode != info.tile_mode ||
+             cache_image.info.num_samples != info.num_samples ||
+             cache_image.info.bank_swizzle != info.bank_swizzle ||
+             cache_image.info.alt_tile != info.alt_tile ||
+             cache_image.info.resources.layers != info.resources.layers ||
+             cache_image.info.resources.levels != info.resources.levels)) continue;
         if (cache_image.info.size != info.size) {
             continue;
         }
@@ -1114,6 +1211,18 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             continue;
         }
         image_id = cache_id;
+    }
+
+    // Prefer an exact match. Reuse the surface backing before processing
+    // unrelated overlaps, preserving its pixels, views and registration.
+    if (!image_id && surface_alias) {
+        image_id = surface_alias;
+        static std::atomic<unsigned> reports{};
+        if (reports.fetch_add(1, std::memory_order_relaxed) < 12) {
+            std::fprintf(stderr,"TLOU2 display reuse id=%u size=%#x requested=%#x extent=%ux%u binding=%u\n",
+                         image_id.index, slot_images[image_id].info.guest_size, info.guest_size,
+                         info.size.width, info.size.height, unsigned(desc.type));
+        }
     }
 
     // gow3 (GOW3_PERF_DIAG): what was cached here, read before overlap resolution may free it.
@@ -1217,6 +1326,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .layers = info.resources.layers,
         .generation = registry_generation.load(std::memory_order_relaxed),
         .cached_uid = image.image_uid,
+        .pitch = info.pitch, .samples = info.num_samples, .bits = info.num_bits,
+        .tile = info.tile_mode, .swizzle = info.bank_swizzle,
+        .alt = info.alt_tile, .pow2 = bool(info.props.is_pow2),
+        .surface_alias = surface_alias && surface_alias == image_id,
         .image_id = image_id,
         .view_mip = view_mip,
         .view_slice = view_slice,
@@ -1329,7 +1442,10 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
         }
         RegisterMeta(desc.info.meta_info.htile_addr,
                               MetaDataInfo{.type = MetaType::HTile,
-                                           .clear_mask = image.info.meta_info.htile_clear_mask, .owner_uid = image.image_uid});
+                                           .clear_mask = image.info.meta_info.htile_clear_mask, .owner_uid = image.image_uid,
+                                           .width = u32(image.info.size.width), .height = u32(image.info.size.height),
+                                           .layers = u32(image.info.resources.layers),
+                                           .htile_stencil = Shader::Tlou2::Enabled() && desc.info.props.has_stencil}, Shader::Tlou2::Enabled());
         image.info.meta_info.htile_addr = desc.info.meta_info.htile_addr;
     }
 
@@ -1933,7 +2049,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
         ReleaseMeta(meta_info.fmask_addr, image.image_uid);
     }
     if (meta_info.htile_addr) {
-        ReleaseMeta(meta_info.htile_addr, image.image_uid);
+        ReleaseMeta(meta_info.htile_addr, image.image_uid, Shader::Tlou2::Enabled());
     }
 
     {

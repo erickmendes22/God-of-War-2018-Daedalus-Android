@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/tlou2_table_limits.h"
+#include "shader_recompiler/ir/passes/tlou2_cube.h"
+#include "shader_recompiler/ir/passes/tlou2_sample_index.h"
 #include <limits>
 #include <string>
 #include <atomic>
@@ -120,7 +123,7 @@ public:
 
     u32 Add(const ImageResource& desc) {
         const u32 index{Add(image_resources, desc, [&desc](const auto& existing) {
-            return desc.table == existing.table && (!desc.table.count || desc.is_depth == existing.is_depth) &&
+            return desc.is_cube_table == existing.is_cube_table && desc.table == existing.table && (!desc.table.count || (desc.is_depth == existing.is_depth && desc.is_written == existing.is_written)) &&
                    desc.sharp_fetch == existing.sharp_fetch && desc.is_array == existing.is_array &&
                    desc.mip_fallback_mode == existing.mip_fallback_mode &&
                    desc.constant_mip_index == existing.constant_mip_index &&
@@ -152,12 +155,27 @@ public:
 
 private:
     template <typename Descriptors, typename Descriptor, typename Func>
-    static u32 Add(Descriptors& descriptors, const Descriptor& desc, Func&& pred) {
+    u32 Add(Descriptors& descriptors, const Descriptor& desc, Func&& pred) {
         const auto it{std::ranges::find_if(descriptors, pred)};
         if (it != descriptors.end()) {
             return static_cast<u32>(std::distance(descriptors.begin(), it));
         }
+        if (descriptors.size() == descriptors.capacity()) {
+            std::fprintf(stderr, "TLOU2 shader resource capacity shader=%llx buffers=%zu images=%zu samplers=%zu fmasks=%zu\n",
+                         static_cast<unsigned long long>(info.pgm_hash), buffer_resources.size(),
+                         image_resources.size(), sampler_resources.size(), fmask_resources.size());
+        }
         descriptors.push_back(desc);
+        constexpr size_t previous = std::is_same_v<Descriptor, ImageResource> ? 64 :
+                                    std::is_same_v<Descriptor, BufferResource> ? 40 :
+                                    std::is_same_v<Descriptor, SamplerResource> ? 16 : 8;
+        if (descriptors.size() == previous + 1) {
+            static std::atomic<unsigned> reports{};
+            if (reports.fetch_add(1, std::memory_order_relaxed) < 12)
+                std::fprintf(stderr, "TLOU2 resource expansion shader=%llx buffers=%zu images=%zu samplers=%zu fmasks=%zu\n",
+                             static_cast<unsigned long long>(info.pgm_hash), buffer_resources.size(),
+                             image_resources.size(), sampler_resources.size(), fmask_resources.size());
+        }
         return static_cast<u32>(descriptors.size()) - 1;
     }
 
@@ -345,9 +363,13 @@ static void DescribeTableValue(const IR::Value& v, std::string& out, unsigned de
 
 static const char* PrepareImageTable(Info& info, ImageResource& image, const TableMatch& match) {
     auto layout = match.layout;
-    if (image.is_written) return "storage";
+    if (image.is_written && (!EmulatorSettings.tlou_storage_tables ||
+        info.sw_stage != SwStage::Compute || image.is_atomic || image.is_depth)) return "storage";
     if (image.is_r128) return "r128";
     if (!layout.count) return "expression";
+    // Sixteen bounded entries and one permanently null sink. An out-of-range
+    // store must never overwrite the last valid volume.
+    if (image.is_written) layout.count = 17;
     if (layout.pointer + (layout.buffer ? 4u : 2u) > info.srt_info.flattened_bufsize_dw)
         return "pointer";
     u32 tables = 0;
@@ -355,14 +377,14 @@ static const char* PrepareImageTable(Info& info, ImageResource& image, const Tab
         if (!other.table.count) continue;
         ++tables;
         layout.flat = other.table.flat;
-        if (layout == other.table && image.sharp_fetch == other.sharp_fetch &&
+        if (image.is_cube_table == other.is_cube_table && layout == other.table && image.is_written == other.is_written && image.sharp_fetch == other.sharp_fetch &&
             image.is_array == other.is_array && image.is_depth == other.is_depth &&
             image.post_op == other.post_op && image.post_op_dw1_mask == other.post_op_dw1_mask) {
             image.table = layout;
             return "reuse";
         }
     }
-    const u32 budget = info.sw_stage == SwStage::Compute ? EmulatorSettings.gow_compute_tables : 2u;
+    const u32 budget = info.sw_stage == SwStage::Compute ? EmulatorSettings.gow_compute_tables : Tlou2::graphics_tables;
     if (tables >= budget) return "device-budget";
     if (info.srt_info.flattened_bufsize_dw > 0xffffu - 256) return "snapshot-limit";
     layout.flat = static_cast<u16>(info.srt_info.flattened_bufsize_dw);
@@ -370,6 +392,12 @@ static const char* PrepareImageTable(Info& info, ImageResource& image, const Tab
     info.flattened_ud_buf.resize(info.srt_info.flattened_bufsize_dw);
     image.table = layout;
     info.RefreshGowTable(image);
+    if (image.is_written) {
+        static std::atomic<unsigned> notices{};
+        if (notices.fetch_add(1, std::memory_order_relaxed) < 12)
+            std::fprintf(stderr, "TLOU2 storage image table shader=%llx slots=%u\n",
+                         static_cast<unsigned long long>(info.pgm_hash), unsigned(layout.count - 1));
+    }
     return "new";
 }
 
@@ -410,7 +438,8 @@ void PatchImageSharp(const TableMatch& match, const ResourceDiscovery& resource,
 
     bool missing = true;
     for (const auto loc : image_res.sharp_fetch.offsets) missing &= loc == UNKNOWN_LOCATION;
-    if (missing && EmulatorSettings.gow_image_tables) {
+    if (missing && EmulatorSettings.gow_image_tables && !needs_mip_storage_fallback) {
+        image_res.is_cube_table = Tlou2::Enabled() && Tlou2::CubeCoordinates(inst);
         const char* result = PrepareImageTable(info, image_res, match);
         const auto& t = match.layout;
         static std::atomic<unsigned> samples{};
@@ -503,7 +532,8 @@ void PatchImageSharp(const TableMatch& match, const ResourceDiscovery& resource,
         auto* block = inst.GetParent();
         const auto at = IR::Block::InstructionList::s_iterator_to(inst);
         IR::IREmitter emit{*block, at};
-        const auto index = emit.UMin(IR::U32{match.index}, emit.Imm32(image_res.table.count - 1u));
+        const auto index = Tlou2::SampleIndex(emit, IR::U32{match.index}, info.pgm_hash,
+            image_res.table.count, image_res.is_written, Tlou2::Enabled());
         block->PrependNewInst(at, IR::Opcode::SetImageTableIndex,
                               {emit.Imm32(image_binding), index});
     }

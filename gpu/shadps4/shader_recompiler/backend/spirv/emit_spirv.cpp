@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <span>
+#include "shader_recompiler/tlou2_gpu.h"
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -152,6 +153,7 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
 }
 
 void Traverse(EmitContext& ctx, const IR::Program& program) {
+    Id loop_budget{};
     IR::Block* current_block{};
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         switch (node.type) {
@@ -197,6 +199,19 @@ void Traverse(EmitContext& ctx, const IR::Program& program) {
             break;
         case IR::AbstractSyntaxNode::Type::Repeat: {
             Id cond{ctx.Def(node.data.repeat.cond)};
+            // Boboetto a1903eef: bound back edges per invocation on Adreno.
+            if (Shader::Tlou2::Enabled()) {
+                if (!Sirit::ValidId(loop_budget)) {
+                    loop_budget = ctx.DefineVar(ctx.U32[1], spv::StorageClass::Private,
+                                                ctx.u32_zero_value);
+                    ctx.Name(loop_budget, "tlou_loop_budget");
+                    ctx.interfaces.push_back(loop_budget);
+                }
+                const Id n = ctx.OpIAdd(ctx.U32[1], ctx.OpLoad(ctx.U32[1], loop_budget), ctx.ConstU32(1U));
+                ctx.OpStore(loop_budget, n);
+                cond = ctx.OpLogicalAnd(ctx.U1[1], cond,
+                    ctx.OpULessThan(ctx.U1[1], n, ctx.ConstU32(65536U)));
+            }
             const Id loop_header_label{node.data.repeat.loop_header->Definition<Id>()};
             const Id merge_label{node.data.repeat.merge->Definition<Id>()};
             ctx.OpBranchConditional(cond, loop_header_label, merge_label);
@@ -266,8 +281,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
         if (!image.table.count) continue;
         ctx.AddExtension("SPV_EXT_descriptor_indexing");
         ctx.AddCapability(spv::Capability::ShaderNonUniform);
-        ctx.AddCapability(spv::Capability::SampledImageArrayNonUniformIndexing);
-        break;
+        ctx.AddCapability(image.is_written ? spv::Capability::StorageImageArrayNonUniformIndexing
+                                           : spv::Capability::SampledImageArrayNonUniformIndexing);
     }
     ctx.AddCapability(spv::Capability::ImageQuery);
     ctx.AddCapability(spv::Capability::Int8);

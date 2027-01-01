@@ -3,6 +3,8 @@
 
 #include <unordered_map>
 #include "tlou2_lights.h"
+#include "tlou2_phi.h"
+#include "tlou2_split.h"
 #include "shader_recompiler/tlou2_gpu.h"
 #include <cstdio>
 #include "video_core/gow_graphics_log.h"
@@ -275,6 +277,24 @@ static T ReadSrtWord(const u8* base, u32 offset) {
     return word;
 }
 
+// Combine adjacent source/destination words without changing the cache format.
+// Never cross a cache line. A fault retries with the original per-word reader.
+static bool ReadSrtLine(const u8* base, u32 offset, u32* dst, u32 words) {
+    Shader::Tlou2::SrtScope::Before(reinterpret_cast<uintptr_t>(base)+offset,words*4);
+    sigjmp_buf* const previous = runtime_fault_recover;
+    sigjmp_buf recover;
+    if (sigsetjmp(recover,0)) {
+        runtime_fault_recover=previous;
+        return false;
+    }
+    runtime_fault_recover=&recover;
+    u32 tmp[16];
+    std::memcpy(tmp,base+offset,words*4);
+    runtime_fault_recover=previous;
+    std::memcpy(dst,tmp,words*4);
+    return true;
+}
+
 void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
     GowGraphicsLog::srtRuns.fetch_add(1, std::memory_order_relaxed);
     const u8* stack[MaxDepth];
@@ -284,6 +304,11 @@ void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
 
     for (u32 pc = 1;;) {
         const u32 op = code[pc++] & ~OpZeroed;
+        if (op >= OpFPFloor32) {
+            if (!EvaluateOffset(op, values, count)) return;
+            continue;
+        }
+        if (count >= MaxValues && (op == OpImm || op == OpFlat || op == OpUserData)) return;
         switch (op) {
         case OpEnd:
             return;
@@ -301,6 +326,17 @@ void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
         case OpCopyImm:
         case OpCopyDyn: {
             const u32 offset = (op == OpCopyImm ? code[pc++] : values[--count]) << 2;
+            if (op==OpCopyImm && pointer && Shader::Tlou2::SrtScope::current) {
+                const u32 slot=code[pc];
+                const u32 room=(64-((reinterpret_cast<uintptr_t>(pointer)+offset)&63u))/4;
+                u32 n=1;
+                while (n<room && offset<=0xffffffffu-4*n && code[pc+3*n-2]==OpCopyImm &&
+                       code[pc+3*n-1]==(offset>>2)+n && code[pc+3*n]==slot+n) ++n;
+                if (n>1 && ReadSrtLine(pointer,offset,flat+slot,n)) {
+                    pc+=3*n-2;
+                    break;
+                }
+            }
             const u32 value = ReadSrtWord<u32>(pointer, offset);
             flat[code[pc++]] = value;
             break;
@@ -314,6 +350,19 @@ void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
             break;
         case OpFindILsb32:
             values[count - 1] = FindLowestBit(values[count - 1]);
+            break;
+        case OpFloatToSigned: {
+            const float x = std::bit_cast<float>(values[count-1]);
+            // Match FCVTZS for NaN, out-of-range values and truncation.
+            values[count-1] = x != x ? 0u : x >= 2147483648.f ? 0x7fffffffu :
+                x <= -2147483648.f ? 0x80000000u : u32(static_cast<int32_t>(x));
+            break;
+        }
+        case OpSignedToFloat:
+            values[count-1] = std::bit_cast<u32>(float(std::bit_cast<int32_t>(values[count-1])));
+            break;
+        case OpUnsignedToFloat:
+            values[count-1] = std::bit_cast<u32>(float(values[count-1]));
             break;
         case OpNot:
             values[count - 1] = ~values[count - 1];
@@ -331,6 +380,7 @@ void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
             switch (op) {
             case OpAdd: a += b; break;
             case OpSub: a -= b; break;
+            case OpUMulHi: a = u32((u64(a) * b) >> 32); break;
             case OpMul: a *= b; break;
             case OpShl: a <<= b & 31; break;
             case OpShr: a >>= b & 31; break;
@@ -339,6 +389,8 @@ void RunSrtProgram(const u32* code, const u32* user_data, u32* flat) {
             case OpXor: a ^= b; break;
             case OpUMin: a = std::min(a, b); break;
             case OpUMax: a = std::max(a, b); break;
+            case OpSMin: a = (a ^ 0x80000000u) < (b ^ 0x80000000u) ? a : b; break;
+            case OpSMax: a = (a ^ 0x80000000u) > (b ^ 0x80000000u) ? a : b; break;
             default: UNREACHABLE_MSG("Bad SRT program op {}", op);
             }
             break;
@@ -365,7 +417,8 @@ void Info::RefreshGowTable(const ImageResource& image) {
     const u64 base = raw & 0xffffffffffULL;
     if (!base || (base & 3) || t.stride < 32) return;
     const u64 step = (raw >> 48) & 0x3fff;
-    const u64 limit = t.buffer ? (step ? step : 1) * flat[t.pointer+2] : (1ULL << 40) - base;
+    const u64 limit = t.buffer ? std::min<u64>((step ? step : 1) * flat[t.pointer+2],
+                                                (1ULL << 40) - base) : (1ULL << 40) - base;
     static const bool tlou2 = [] {
         const char* flag = std::getenv("DAEDALUS_TLOU2_LIGHTS");
         return flag && std::strcmp(flag, "1") == 0;
@@ -379,12 +432,18 @@ void Info::RefreshGowTable(const ImageResource& image) {
     // Reading a table is speculative. A bad page must not unwind the draw worker.
     sigjmp_buf* const prior = runtime_fault_recover;
     sigjmp_buf guard;
-    if (sigsetjmp(guard, 0)) {
-        runtime_fault_recover = prior;
+    // A fault in a sparse slot must not discard the rest of the light table.
+    // The cursor is volatile because siglongjmp restores the caller registers.
+    volatile u32 next_slot=0;
+    if (sigsetjmp(guard, 0) && !tlou2) {
+        runtime_fault_recover=prior;
         return;
     }
-    runtime_fault_recover = &guard;
-    for (u32 n = 0; n < t.count; ++n) {
+    runtime_fault_recover=&guard;
+    const u32 slots = image.is_written ? t.count - 1u : t.count;
+    while (next_slot < slots) {
+        const u32 n=next_slot;
+        next_slot=n+1;
         const u64 off = t.offset + u64(n) * t.stride;
         if (off + 32 > limit || base + off + 32 > (1ULL << 40)) break;
         if (light_records) {
@@ -392,7 +451,10 @@ void Info::RefreshGowTable(const ImageResource& image) {
             if (!Core::Memory::Instance()->ClampRangeSize(flags, 1) ||
                 !Tlou2::HasImage(t.stride, *reinterpret_cast<const u8*>(flags))) continue;
         }
-        if (Core::Memory::Instance()->ClampRangeSize(base + off, 32) < 32) break;
+        if (Core::Memory::Instance()->ClampRangeSize(base + off, 32) < 32) {
+            if (tlou2) continue;
+            break;
+        }
         AmdGpu::Image desc{};
         static_assert(sizeof(desc) == 32);
         u32 words[8];
@@ -810,6 +872,31 @@ static bool IsAllowedOffsetInstruction(const IR::Inst* inst) {
     case IR::Opcode::UMax32:
     case IR::Opcode::BitFieldUExtract:
         return true;
+#ifndef ARCH_X86_64
+    case IR::Opcode::CompositeExtractU32x2:
+    case IR::Opcode::CompositeExtractU32x3:
+    case IR::Opcode::CompositeExtractU32x4:
+    case IR::Opcode::CompositeExtractF32x2:
+    case IR::Opcode::CompositeExtractF32x3:
+    case IR::Opcode::CompositeExtractF32x4:
+    case IR::Opcode::CompositeConstructU32x2:
+    case IR::Opcode::CompositeConstructU32x3:
+    case IR::Opcode::CompositeConstructU32x4:
+    case IR::Opcode::CompositeConstructF32x2:
+    case IR::Opcode::CompositeConstructF32x3:
+    case IR::Opcode::CompositeConstructF32x4:
+    case IR::Opcode::FPSaturate32:
+    case IR::Opcode::ConvertF32F16:
+    case IR::Opcode::ConvertF16F32:
+    case IR::Opcode::BitCastF16U16:
+    case IR::Opcode::BitCastU16F16:
+    case IR::Opcode::ConvertU32U16:
+    case IR::Opcode::ConvertU16U32:
+    case IR::Opcode::INotEqual64:
+    case IR::Opcode::Ballot:
+    case IR::Opcode::ShuffleXor:
+        return Shader::Tlou2::Enabled();
+#endif
     default:
         return false;
     }
@@ -1000,7 +1087,9 @@ static bool ComputeOffset(SrtProgram& p, PassInfo& pass_info, const IR::Value& o
 
 static bool EmitOperand(SrtProgram& p, PassInfo& pass_info, const IR::Value& value) {
     if (value.IsImmediate()) {
-        p.insert(p.end(), {OpImm, value.U32()});
+        p.insert(p.end(), {OpImm, value.Type() == IR::Type::F32 ? std::bit_cast<u32>(value.F32()) :
+            value.Type() == IR::Type::U16 ? u32(value.U16()) :
+            value.Type() == IR::Type::U1 ? u32(value.U1()) : value.U32()});
         return true;
     }
     return ComputeOffset(p, pass_info, value);
@@ -1008,7 +1097,18 @@ static bool EmitOperand(SrtProgram& p, PassInfo& pass_info, const IR::Value& val
 
 static bool EmitComputeOffsetOp(SrtProgram& p, PassInfo& pass_info, IR::Inst* inst,
                                 SrtOp op, size_t args) {
-    ASSERT(!inst->AreAllArgsImmediates());
+    // The ARM walker also accepts constants originating outside SplitOffsetReads.
+    // Emit one immediate for a literal index, otherwise retain normal operand
+    // encoding (OpImm supports literal operands on either side).
+    if (inst->AreAllArgsImmediates()) {
+        if (args==2 && inst->Arg(0).Type()==IR::Type::U32 && inst->Arg(1).Type()==IR::Type::U32) {
+            if (auto value=Shader::Tlou2::FoldOffset(inst->GetOpcode(),inst->Arg(0).U32(),
+                                                    inst->Arg(1).U32())) {
+                p.insert(p.end(), {OpImm,*value});
+                return true;
+            }
+        }
+    }
     for (size_t i = 0; i < args; ++i) {
         ABORT_ON_FAILURE(EmitOperand(p, pass_info, inst->Arg(i)));
     }
@@ -1028,20 +1128,12 @@ static bool ComputeOffset(SrtProgram& p, PassInfo& pass_info, const IR::Value& o
                 return false;
             };
             if (pass_info.phiDepth >= 12) return reject("cycle-or-depth");
-            size_t first = inst->NumArgs();
-            for (size_t i = 0; i < inst->NumArgs(); ++i) {
-                const auto arg = inst->Arg(i);
-                if (arg.TryInst() == inst) continue;
-                if (first == inst->NumArgs()) {
-                    first = i;
-                } else if (pass_info.gvn_table.GetValueNumber(arg) !=
-                           pass_info.gvn_table.GetValueNumber(inst->Arg(first))) {
-                    return reject("varying");
-                }
-            }
-            if (first == inst->NumArgs()) return reject("no-entry");
+            const auto entry = IR::UniformSharpIndex(inst, [&](IR::Value lhs, IR::Value rhs) {
+                return pass_info.gvn_table.GetValueNumber(lhs) == pass_info.gvn_table.GetValueNumber(rhs);
+            });
+            if (!entry) return reject("varying");
             ++pass_info.phiDepth;
-            const bool ok = EmitOperand(p, pass_info, inst->Arg(first));
+            const bool ok = EmitOperand(p, pass_info, *entry);
             --pass_info.phiDepth;
             if (!ok) return reject("dependency");
             ++pass_info.phiResolved;
@@ -1072,6 +1164,83 @@ static bool ComputeOffset(SrtProgram& p, PassInfo& pass_info, const IR::Value& o
         }
         ++pass_info.flatBlocked;
         return false;
+    case IR::Opcode::CompositeExtractU32x2:
+    case IR::Opcode::CompositeExtractU32x3:
+    case IR::Opcode::CompositeExtractU32x4:
+    case IR::Opcode::CompositeExtractF32x2:
+    case IR::Opcode::CompositeExtractF32x3:
+    case IR::Opcode::CompositeExtractF32x4: {
+        // Resolve only a component whose producer is a local constructor.
+        // Dynamic vectors (memory, vertex attributes) need GPU-side indexing.
+        const auto vec = inst->Arg(0), index = inst->Arg(1);
+        if (!Shader::Tlou2::Enabled() || vec.IsImmediate() || !index.IsImmediate() ||
+            index.Type() != IR::Type::U32) return false;
+        auto* producer = vec.TryInst();
+        if (!producer || index.U32() >= producer->NumArgs()) return false;
+        switch (producer->GetOpcode()) {
+        case IR::Opcode::CompositeConstructU32x2:
+        case IR::Opcode::CompositeConstructU32x3:
+        case IR::Opcode::CompositeConstructU32x4:
+        case IR::Opcode::CompositeConstructF32x2:
+        case IR::Opcode::CompositeConstructF32x3:
+        case IR::Opcode::CompositeConstructF32x4:
+            return EmitOperand(p, pass_info, producer->Arg(index.U32()));
+        default:
+            ++pass_info.opBlocked;
+            return false;
+        }
+    }
+    case IR::Opcode::ConvertF32F16:
+    case IR::Opcode::ConvertF16F32:
+    case IR::Opcode::FPSaturate32:
+        if (!Shader::Tlou2::Enabled() || !EmitOperand(p, pass_info, inst->Arg(0))) return false;
+        p.push_back(inst->GetOpcode() == IR::Opcode::ConvertF32F16 ? OpHalfToFloat :
+                    inst->GetOpcode() == IR::Opcode::ConvertF16F32 ? OpFloatToHalf : OpSaturate);
+        return true;
+    case IR::Opcode::BitCastF16U16:
+    case IR::Opcode::BitCastU16F16:
+    case IR::Opcode::ConvertU32U16:
+    case IR::Opcode::ConvertU16U32:
+        if (!Shader::Tlou2::Enabled() || !EmitOperand(p, pass_info, inst->Arg(0))) return false;
+        p.insert(p.end(), {OpImm, 0xffffu, OpAnd});
+        return true;
+    case IR::Opcode::INotEqual64: {
+        // Only ballot(predicate) != 0 is reducible to a uniform predicate.
+        const auto lhs = inst->Arg(0), rhs = inst->Arg(1);
+        auto* vote = lhs.IsImmediate() ? nullptr : lhs.TryInst();
+        if (!Shader::Tlou2::Enabled() || !vote || vote->GetOpcode() != IR::Opcode::Ballot ||
+            !rhs.IsImmediate() || rhs.Type() != IR::Type::U64 || rhs.U64() != 0) return false;
+        return EmitOperand(p, pass_info, vote->Arg(0));
+    }
+    case IR::Opcode::ShuffleXor:
+        // Lane-dependent loads still fail recursively in the scalar walker.
+        return Shader::Tlou2::Enabled() && EmitOperand(p, pass_info, inst->Arg(0));
+    case IR::Opcode::FPFloor32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPFloor32, 1);
+    case IR::Opcode::FPTrunc32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPTrunc32, 1);
+    case IR::Opcode::FPAbs32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPAbs32, 1);
+    case IR::Opcode::FPNeg32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPNeg32, 1);
+    case IR::Opcode::FPAdd32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPAdd32, 2);
+    case IR::Opcode::FPSub32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPSub32, 2);
+    case IR::Opcode::FPMul32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPMul32, 2);
+    case IR::Opcode::FPMin32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPMin32, 2);
+    case IR::Opcode::FPMax32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPMax32, 2);
+    case IR::Opcode::FPFma32: return EmitComputeOffsetOp(p, pass_info, inst, OpFPFma32, 3);
+    case IR::Opcode::SelectF32: return EmitComputeOffsetOp(p, pass_info, inst, OpSelectF32, 3);
+    case IR::Opcode::SelectU32: return EmitComputeOffsetOp(p, pass_info, inst, OpSelectU32, 3);
+    case IR::Opcode::IEqual32: return EmitComputeOffsetOp(p, pass_info, inst, OpIEqual32, 2);
+    case IR::Opcode::INotEqual32: return EmitComputeOffsetOp(p, pass_info, inst, OpINotEqual32, 2);
+    case IR::Opcode::SLessThan32: return EmitComputeOffsetOp(p, pass_info, inst, OpSLessThan32, 2);
+    case IR::Opcode::SGreaterThan32: return EmitComputeOffsetOp(p, pass_info, inst, OpSGreaterThan32, 2);
+    case IR::Opcode::SLessThanEqual32: return EmitComputeOffsetOp(p, pass_info, inst, OpSLessThanEqual32, 2);
+    case IR::Opcode::SGreaterThanEqual32: return EmitComputeOffsetOp(p, pass_info, inst, OpSGreaterThanEqual32, 2);
+    case IR::Opcode::ConvertU32F32: return EmitComputeOffsetOp(p, pass_info, inst, OpFloatToUnsigned, 1);
+    case IR::Opcode::ULessThan32: return EmitComputeOffsetOp(p, pass_info, inst, OpULessThan32, 2);
+    case IR::Opcode::UGreaterThan32: return EmitComputeOffsetOp(p, pass_info, inst, OpUGreaterThan32, 2);
+    case IR::Opcode::ULessThanEqual32: return EmitComputeOffsetOp(p, pass_info, inst, OpULessThanEqual32, 2);
+    case IR::Opcode::UGreaterThanEqual32: return EmitComputeOffsetOp(p, pass_info, inst, OpUGreaterThanEqual32, 2);
+    case IR::Opcode::LogicalNot: return EmitComputeOffsetOp(p, pass_info, inst, OpLogicalNot, 1);
+    case IR::Opcode::LogicalAnd: return EmitComputeOffsetOp(p, pass_info, inst, OpLogicalAnd, 2);
+    case IR::Opcode::LogicalOr: return EmitComputeOffsetOp(p, pass_info, inst, OpLogicalOr, 2);
     case IR::Opcode::IAdd32: return EmitComputeOffsetOp(p, pass_info, inst, OpAdd, 2);
     case IR::Opcode::ISub32: return EmitComputeOffsetOp(p, pass_info, inst, OpSub, 2);
     case IR::Opcode::IMul32: return EmitComputeOffsetOp(p, pass_info, inst, OpMul, 2);
@@ -1085,6 +1254,41 @@ static bool ComputeOffset(SrtProgram& p, PassInfo& pass_info, const IR::Value& o
         p.push_back(OpFindILsb32);
         return true;
     case IR::Opcode::BitwiseNot32: return EmitComputeOffsetOp(p, pass_info, inst, OpNot, 1);
+    case IR::Opcode::BitCastF32U32:
+    case IR::Opcode::BitCastU32F32:
+        return EmitOperand(p, pass_info, inst->Arg(0));
+    case IR::Opcode::ConvertS32F32:
+    case IR::Opcode::ConvertF32S32:
+    case IR::Opcode::ConvertF32U32:
+        ABORT_ON_FAILURE(EmitOperand(p, pass_info, inst->Arg(0)));
+        p.push_back(inst->GetOpcode() == IR::Opcode::ConvertS32F32 ? OpFloatToSigned :
+                    inst->GetOpcode() == IR::Opcode::ConvertF32S32 ? OpSignedToFloat : OpUnsignedToFloat);
+        return true;
+    case IR::Opcode::UMulHi: return EmitComputeOffsetOp(p, pass_info, inst, OpUMulHi, 2);
+    case IR::Opcode::SMin32: return EmitComputeOffsetOp(p, pass_info, inst, OpSMin, 2);
+    case IR::Opcode::SMax32: return EmitComputeOffsetOp(p, pass_info, inst, OpSMax, 2);
+    case IR::Opcode::ReadLane:
+    case IR::Opcode::ReadFirstLane: {
+        // The walker knows only scalar data. It cannot evaluate a varying
+        // attribute or assume that lane zero is the first active lane.
+        auto src = inst->Arg(0);
+        if (inst->GetOpcode() == IR::Opcode::ReadLane && inst->Arg(1).IsImmediate()) {
+            const u32 lane = inst->Arg(1).U32();
+            if (lane >= 64) return false;
+            for (unsigned depth = 0; depth < 64 && !src.IsImmediate(); ++depth) {
+                auto* write = src.TryInst();
+                if (!write || write->GetOpcode() != IR::Opcode::WriteLane) break;
+                if (!write->Arg(2).IsImmediate() || write->Arg(2).U32() >= 64) return false;
+                if (write->Arg(2).U32() == lane) {
+                    src = write->Arg(1);
+                    break;
+                }
+                src = write->Arg(0);
+            }
+        }
+        if (!src.IsImmediate() && !src.TryInst()) return false;
+        return EmitOperand(p, pass_info, src);
+    }
     case IR::Opcode::UMin32: return EmitComputeOffsetOp(p, pass_info, inst, OpUMin, 2);
     case IR::Opcode::UMax32: return EmitComputeOffsetOp(p, pass_info, inst, OpUMax, 2);
     case IR::Opcode::BitFieldUExtract:
@@ -1257,6 +1461,17 @@ void SimplifyReadConstAddressAdd(IR::Inst& inst) {
 } // Anonymous namespace
 
 void FlattenExtendedUserdataPass(IR::Program& program) {
+    if (Shader::Tlou2::Enabled()) {
+        for (auto* block : program.blocks)
+            for (auto& op : *block)
+                if (op.GetOpcode()==IR::Opcode::ReadConst) SimplifyReadConstAddressAdd(op);
+    }
+    if (const auto count = Shader::Tlou2::SplitOffsetReads(program, IsAllowedOffsetInstruction)) {
+        static std::atomic_uint reports{};
+        if (reports.fetch_add(1)<48)
+            std::fprintf(stderr,"TLOU2 SRT split hash=%016llx reads=%u\n",
+                         (unsigned long long)program.info.pgm_hash,count);
+    }
     auto& post_order = program.post_order_blocks;
     PassInfo pass_info;
 
@@ -1282,7 +1497,7 @@ void FlattenExtendedUserdataPass(IR::Program& program) {
                 }
             }
 
-            SimplifyReadConstAddressAdd(inst);
+            if (!Shader::Tlou2::Enabled()) SimplifyReadConstAddressAdd(inst);
 
             all_readconsts.push_back(&inst);
 

@@ -8,8 +8,25 @@
 #include "core/libraries/libs.h"
 
 #include <string_view>
+#include <mutex>
+#include <unordered_set>
 
 namespace Libraries::AvPlayer {
+namespace {
+std::mutex handles_mutex;
+std::unordered_set<AvPlayerHandle> active_handles;
+
+AvPlayerHandle RegisterPlayer(AvPlayerHandle player) {
+    std::scoped_lock lock{handles_mutex};
+    active_handles.insert(player);
+    return player;
+}
+
+bool IsActiveHandle(AvPlayerHandle player) {
+    std::scoped_lock lock{handles_mutex};
+    return active_handles.contains(player);
+}
+} // namespace
 
 s32 PS4_SYSV_ABI sceAvPlayerAddSource(AvPlayerHandle handle, const char* filename) {
     LOG_TRACE(Lib_AvPlayer, "filename = {}", filename);
@@ -39,6 +56,10 @@ s32 PS4_SYSV_ABI sceAvPlayerClose(AvPlayerHandle handle) {
     if (handle == nullptr) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
+    {
+        std::scoped_lock lock{handles_mutex};
+        if (!active_handles.erase(handle)) return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
+    }
     delete handle;
     return ORBIS_OK;
 }
@@ -53,7 +74,7 @@ u64 PS4_SYSV_ABI sceAvPlayerCurrentTime(AvPlayerHandle handle) {
 
 s32 PS4_SYSV_ABI sceAvPlayerDisableStream(AvPlayerHandle handle, u32 stream_id) {
     LOG_ERROR(Lib_AvPlayer, "(STUBBED) called");
-    if (handle == nullptr) {
+    if (!IsActiveHandle(handle)) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
     return ORBIS_OK;
@@ -115,7 +136,7 @@ AvPlayerHandle PS4_SYSV_ABI sceAvPlayerInit(AvPlayerInitData* data) {
         return nullptr;
     }
 
-    return new AvPlayer(*data);
+    return RegisterPlayer(new AvPlayer(*data));
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerInitEx(const AvPlayerInitDataEx* p_data, AvPlayerHandle* p_player) {
@@ -140,7 +161,7 @@ s32 PS4_SYSV_ABI sceAvPlayerInitEx(const AvPlayerInitDataEx* p_data, AvPlayerHan
     data.num_output_video_framebuffers = p_data->num_output_video_framebuffers;
     data.auto_start = p_data->auto_start;
 
-    *p_player = new AvPlayer(data);
+    *p_player = RegisterPlayer(new AvPlayer(data));
     return ORBIS_OK;
 }
 
@@ -153,11 +174,8 @@ bool PS4_SYSV_ABI sceAvPlayerIsActive(AvPlayerHandle handle) {
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerJumpToTime(AvPlayerHandle handle, uint64_t time) {
-    LOG_ERROR(Lib_AvPlayer, "(STUBBED) called, time (msec) = {}", time);
-    if (handle == nullptr) {
-        return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
-    }
-    return ORBIS_OK;
+    if (!handle) return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
+    return handle->JumpToTime(time);
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerPause(AvPlayerHandle handle) {
@@ -198,7 +216,13 @@ s32 PS4_SYSV_ABI sceAvPlayerSetAvSyncMode(AvPlayerHandle handle, AvPlayerAvSyncM
 }
 
 s32 PS4_SYSV_ABI sceAvPlayerSetLogCallback(AvPlayerLogCallback log_cb, void* user_data) {
-    LOG_ERROR(Lib_AvPlayer, "(STUBBED) called");
+    // The ABI registers the pair. Host loggers cannot call guest function pointers directly.
+    static std::mutex log_mutex;
+    static AvPlayerLogCallback callback{};
+    static void* opaque{};
+    std::scoped_lock lock{log_mutex};
+    callback = log_cb;
+    opaque = user_data;
     return ORBIS_OK;
 }
 
@@ -215,7 +239,7 @@ s32 PS4_SYSV_ABI sceAvPlayerSetLooping(AvPlayerHandle handle, bool loop_flag) {
 
 s32 PS4_SYSV_ABI sceAvPlayerSetTrickSpeed(AvPlayerHandle handle, s32 trick_speed) {
     LOG_ERROR(Lib_AvPlayer, "(STUBBED) called speed = {}", trick_speed);
-    if (handle == nullptr) {
+    if (!IsActiveHandle(handle)) {
         return ORBIS_AVPLAYER_ERROR_INVALID_PARAMS;
     }
     return ORBIS_OK;

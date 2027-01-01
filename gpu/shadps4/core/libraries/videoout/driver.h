@@ -33,9 +33,11 @@ struct VideoOutPort {
     std::mutex vo_mutex;
     std::mutex port_mutex;
     std::condition_variable vo_cv;
+    std::condition_variable flip_space;
     std::condition_variable vblank_cv;
     int flip_rate = 0;
     int prev_index = -1;
+    FlipOwnership<MaxDisplayBuffers> ownership;
     bool is_open = false;
     bool is_hdr = false;
 
@@ -102,6 +104,7 @@ private:
         s64 flip_arg;
         s32 index;
         bool eop;
+        u64 ticket{};
 
         operator bool() const noexcept {
             return frame != nullptr;

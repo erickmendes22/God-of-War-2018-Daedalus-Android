@@ -518,7 +518,7 @@
 --- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 +++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
 @@ -46,6 +46,8 @@
- static constexpr u32 PipelineKeyVersion = 11u; // gow3: Info layout (ImageResource::needs_native)
+ static constexpr u32 PipelineKeyVersion = 14u; // gow3: Info layout (ImageResource::needs_native)
  } // namespace Serialization
  
 +#include "gow59_vertex.h"
@@ -616,9 +616,9 @@
      scheduler.Record([=, this](vk::CommandBuffer cmdbuf) {
          const auto draw = [&] {
 @@ -1737,6 +1763,10 @@
- 
-     const vk::Pipeline handle = pipeline->Handle();
-     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
+         cs_program.num_thread_x.full == 8 && cs_program.num_thread_y.full == 8 &&
+         cs_program.dim_z == 1 && cs_program.dim_y > 0 && cs_program.dim_y < 33;
+     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y + extra_row, dim_z = cs_program.dim_z;
 +    if (auto* p=GpuProfiler::Get(); p && p->Records(&scheduler) && p->Sampling()) {
 +        ++p->Row59().direct;
 +        p->Row59().requestedGroups += u64(dim_x)*dim_y*dim_z;

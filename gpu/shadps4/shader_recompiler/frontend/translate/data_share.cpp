@@ -5,6 +5,9 @@
 #include "shader_recompiler/ir/reg.h"
 #include "shader_recompiler/runtime_info.h"
 
+#include <array>
+#include "shader_recompiler/tlou2_gpu.h"
+
 namespace Shader::Gcn {
 
 void Translator::EmitDataShare(const GcnInst& inst) {
@@ -310,6 +313,28 @@ void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
     if (offset1 & 0x80) {
         if (offset0 == 0x0 || offset0 == 0x55 || offset0 == 0xAA || offset0 == 0xFF) {
             SetDst(inst.dst[0], ir.QuadBroadcast(src, ir.Imm32(offset0 & 3)));
+        } else if (Shader::Tlou2::Enabled()) {
+            // Boboetto a1903eef: keep helper lanes in the quad on Adreno.
+            std::array<u32, 4> readers{}; // for each pixel those that read it
+            for (u32 lane = 0; lane < 4; ++lane) {
+                readers[(offset0 >> (lane * 2)) & 3] |= 1u << lane;
+            }
+            const IR::U32 id_in_quad = ir.BitwiseAnd(ir.LaneId(), ir.Imm32(3));
+            IR::U32 result;
+            for (u32 lane = 0; lane < 4; ++lane) {
+                if (readers[lane] == 0) {
+                    continue;
+                }
+                const IR::U32 value = ir.QuadBroadcast(src, ir.Imm32(lane));
+                if (result.IsEmpty()) {
+                    result = value;
+                    continue;
+                }
+                const IR::U32 reads =
+                    ir.BitFieldExtract(ir.Imm32(readers[lane]), id_in_quad, ir.Imm32(1));
+                result = IR::U32{ir.Select(ir.INotEqual(reads, ir.Imm32(0)), value, result)};
+            }
+            SetDst(inst.dst[0], result);
         } else {
             const IR::U32 lane_id = ir.LaneId();
             const IR::U32 id_in_quad = ir.BitwiseAnd(lane_id, ir.Imm32(3));

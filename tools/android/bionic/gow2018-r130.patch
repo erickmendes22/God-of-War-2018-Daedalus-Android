@@ -2,10 +2,11 @@ diff --git a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp 
 index 494e9678..67c8fc21 100644
 --- a/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
 +++ b/gpu/shadps4/shader_recompiler/backend/spirv/spirv_emit_context.cpp
-@@ -261,7 +261,7 @@ void EmitContext::DefineBufferProperties() {
+@@ -261,8 +261,8 @@ void EmitContext::DefineBufferProperties() {
              Name(buf_word_offset, fmt::format("buf{}_word_off", binding));
              buffer.Offset(PointerSize::B16) = buf_word_offset;
          }
+         if (narrow_only) continue;
 -        if (True(desc.used_types & IR::Type::U32)) {
 +        if (True(desc.used_types & (IR::Type::U32 | IR::Type::F32))) {
              const Id buf_dword_offset{OpShiftRightLogical(U32[1], buf_offset, ConstU32(2U))};
@@ -292,10 +293,11 @@ diff --git a/gpu/shadps4/shader_recompiler/specialization.h b/gpu/shadps4/shader
 index 0769a45a..4f47fc51 100644
 --- a/gpu/shadps4/shader_recompiler/specialization.h
 +++ b/gpu/shadps4/shader_recompiler/specialization.h
-@@ -4,6 +4,8 @@
+@@ -4,7 +4,9 @@
  #pragma once
 
  #include <bitset>
+ #include "shader_recompiler/tlou2_gpu.h"
 +#include <cstring>
 +#include <type_traits>
 
@@ -731,15 +733,15 @@ index 8cabf22c..2e1fa865 100644
  /* You should increment versions below once corresponding serialization scheme is changed. */
  // Cached SPIR-V and descriptor layouts depend on the active Vulkan paths.
  static u32 GowShaderVersion() {
--    return (EmulatorSettings.gow_image_tables ? 124u + 4u * EmulatorSettings.gow_compute_tables : 120u) +
-+    return (EmulatorSettings.gow_image_tables ? 144u + 4u * EmulatorSettings.gow_compute_tables : 140u) +
-            u32(EmulatorSettings.IsDirectMemoryAccessEnabled()) +
+-    return (EmulatorSettings.gow_image_tables ? 200u + 4u * EmulatorSettings.gow_compute_tables : 196u) +
++    return (EmulatorSettings.gow_image_tables ? 300u + 4u * EmulatorSettings.gow_compute_tables : 296u) +
+            1024u * Shader::Tlou2::graphics_tables + 64u * u32(EmulatorSettings.tlou_storage_tables) + u32(EmulatorSettings.IsDirectMemoryAccessEnabled()) +
             2u * u32(Shader::gow_r64_image_atomics);
  }
--static constexpr u32 ShaderMetaVersion = 10u; // gow3: ImageResource::needs_native
--static constexpr u32 PipelineKeyVersion = 11u; // gow3: Info layout (ImageResource::needs_native)
-+static constexpr u32 ShaderMetaVersion = 12u; // R130 buffer specialization
-+static constexpr u32 PipelineKeyVersion = 13u; // R130 graphics UBO masks
+-static constexpr u32 ShaderMetaVersion = 44u; // TLOU2 cube table selection
+-static constexpr u32 PipelineKeyVersion = 14u; // gow3: Info layout (ImageResource::needs_native)
++static constexpr u32 ShaderMetaVersion = 45u; // TLOU2 cube table selection
++static constexpr u32 PipelineKeyVersion = 15u; // R130 graphics UBO masks
  } // namespace Serialization
 
  #include "gow59_vertex.h"
@@ -911,7 +913,7 @@ index 22ebd5b4..dd9a839c 100644
 -                    LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
 -                                stage.pgm_hash);
 -                }
--                push_data.AddOffset(binding.buffer, adjust);
+-                push_data.AddOffset(binding.buffer, adjust, instance.StorageMinAlignment() <= 16);
 -                buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
 -                bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
 -                if (desc.is_written) {
@@ -942,7 +944,7 @@ index 22ebd5b4..dd9a839c 100644
 +                        LOG_WARNING(Render_Vulkan, "Buffer binding in shader {:#x} isn't dword aligned",
 +                                    stage.pgm_hash);
 +                    }
-+                    push_data.AddOffset(binding.buffer, adjust);
++                    push_data.AddOffset(binding.buffer, adjust, instance.StorageMinAlignment() <= 16);
 +                    buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
 +                    bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
 +                    if (desc.is_written) {

@@ -60,7 +60,7 @@ else
     fi
 fi
 out="$base/out-tlou2"
-cache="$out/r10/$turnip-${key%% *}"
+cache="$out/r45/$turnip-${key%% *}"
 export GOW3_GPU_USER_DIR="$cache/runtime" MESA_SHADER_CACHE_DIR="$cache/mesa"
 mkdir -p "$GOW3_GPU_USER_DIR" "$MESA_SHADER_CACHE_DIR"
 export GOW3_ANDROID_INPUT=1 GOW3_PAD_FILE="$base/android-pad.state" GOW3_PAD_QUIET=1
@@ -75,6 +75,10 @@ export GOW3_DIRECT_MEMORY_ACCESS=0 GOW3_FRAMES_AHEAD=2 GOW3_STALE_READBACK=0
 export GOW3_READBACK_LINEAR=0 GOW3_READBACKS=2 GOW3_DEFERRED_READBACK=1
 # Keep the base renderer. GpuComm owns draw state, VkRecorder records and the timeline retires labels.
 export GOW3_COPY_GPU_BUFFERS=1 GOW3_DRAW_PIPE=0 GOW3_VK_RECORD_THREAD=1 GOW3_FRAME_STATS=1
+# Keep the recorder, title threads and driver on Android's normal cpuset.
+case "$(getprop ro.product.model 2>/dev/null || true)" in
+    NX809J) export TLOU2_FAST_COMMAND="${TLOU2_FAST_COMMAND:-1}" ;;
+esac
 export GOW3_GPU_PROFILE=0
 if [ "$(setting tlou2_gpu_timing)" = 1 ]; then export GOW3_GPU_PROFILE=1; fi
 export GOW2018_CAPTURE_DIR="${GOW2018_CAPTURE_DIR:-$files/diagnostics/logs/gpu-capture}"
@@ -114,12 +118,14 @@ case "${TLOU2_RESOLUTION:-$resolution}" in native) resolution=native ;; *) resol
 "$probe" --vulkan-only || exit 4
 "$runtime/bin/gow3-prepare" "$game" "$out"
 mode=$("$python" "$base/scripts/tlou2.py" "$game" "$out" "$resolution")
+unset TLOU2_BASE_VIDEO
 if [ "$mode" = 720p ]; then
+    if [ "$title_profile" = mobile ]; then export TLOU2_BASE_VIDEO=1; fi
     export GOW3_SCREEN_W=1280 GOW3_SCREEN_H=720 GOW3_OUTPUT_RES=1280x720
 else
     export GOW3_SCREEN_W=1920 GOW3_SCREEN_H=1080 GOW3_OUTPUT_RES=1920x1080
 fi
-echo "TLOU2 R16 profile=$title_profile mode=$mode fps=30 driver=$turnip memory=$DAEDALUS_RETAIL_MEMORY tables=1 lights=1 readbacks=$GOW3_READBACKS fences=$TLOU2_GPU_FENCES srt=range renderer=base drawPipe=$GOW3_DRAW_PIPE vkRecorder=$GOW3_VK_RECORD_THREAD"
+echo "TLOU2 R45 profile=$title_profile mode=$mode fps=30 driver=$turnip memory=$DAEDALUS_RETAIL_MEMORY tables=1 lights=1 readbacks=$GOW3_READBACKS fences=$TLOU2_GPU_FENCES srt=range renderer=base drawPipe=$GOW3_DRAW_PIPE vkRecorder=$GOW3_VK_RECORD_THREAD"
 cd "$base"
 # Only retry an incompatible virtual address layout before starting guest code.
 attempt=1

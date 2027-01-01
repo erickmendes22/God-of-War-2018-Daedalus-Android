@@ -92,6 +92,7 @@ static ABI uint64_t tsc_frequency(void) { return guest_cpu_tsc_frequency(); }
 /* Shared with the GPU library so flip/label timestamps use the guest's clock. */
 uint64_t runtime_process_time_us(void) { return process_time(); }
 uint64_t runtime_process_time_counter(void) { return process_time_counter(); }
+uint64_t runtime_guest_tsc(void) { return read_tsc(); }
 uint64_t runtime_tsc_frequency(void) { return tsc_frequency(); }
 static int sleep_ns(uint64_t ns) {
 #ifdef _WIN32

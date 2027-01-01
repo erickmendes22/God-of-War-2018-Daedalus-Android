@@ -467,13 +467,11 @@ constexpr std::array<InstFormat, 32> InstructionFormatSMRD = {{
     {},
     {},
     // 29 = S_DCACHE_INV_VOL
-    {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 1, 1, ScalarType::Undefined,
-     ScalarType::Undefined},
+    {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 0, 0, ScalarType::Any, ScalarType::Any},
     // 30 = S_MEMTIME
     {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 0, 1, ScalarType::Any, ScalarType::Uint64},
     // 31 = S_DCACHE_INV
-    {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 1, 1, ScalarType::Undefined,
-     ScalarType::Undefined},
+    {InstClass::ScalarMemUt, InstCategory::ScalarMemory, 0, 0, ScalarType::Any, ScalarType::Any},
 }};
 
 constexpr std::array<InstFormat, 59> InstructionFormatVOP2 = {{

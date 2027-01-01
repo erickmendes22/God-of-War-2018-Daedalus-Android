@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/tlou2_progress.h"
 #include "video_core/gow_graphics_log.h"
 #if defined(__linux__)
 #include "core/libraries/videoout/gow3_thread_trace.h"
@@ -134,15 +135,24 @@ void VideoOutDriver::Close(s32 handle) {
     std::scoped_lock lock{mutex};
 
     // Mark as closed
-    main_port.is_open = false;
+    {
+        std::scoped_lock status_lock{main_port.port_mutex};
+        main_port.is_open = false;
+        main_port.flip_status = FlipStatus{};
+    }
+    main_port.flip_space.notify_all();
     main_port.flip_rate = 0;
     main_port.prev_index = -1;
 
     // Clear port information
-    std::memset(main_port.buffer_labels.data(), 0, sizeof(main_port.buffer_labels));
+    {
+        std::scoped_lock label_lock{main_port.vo_mutex};
+        for (unsigned i=0; i<MaxDisplayBuffers; ++i)
+            main_port.ownership.Reset(main_port.buffer_labels, i);
+    }
+    main_port.vo_cv.notify_all();
     std::memset(main_port.groups.data(), 0, sizeof(main_port.groups));
     std::memset(&main_port.vblank_status, 0, sizeof(main_port.vblank_status));
-    main_port.flip_status = FlipStatus{};
 
     // Re-initialize buffers
     std::memset(main_port.buffer_slots.data(), 0, sizeof(main_port.buffer_slots));
@@ -238,8 +248,11 @@ int VideoOutDriver::RegisterBuffers(VideoOutPort* port, s32 startIndex, void* co
         Vulkan::FrameCapture::AddDisplayBuffer(address);
 
         // Reset flip label also when registering buffer
-        port->buffer_labels[startIndex + i] = 0;
-        port->SignalVoLabel();
+        {
+            std::scoped_lock label_lock{port->vo_mutex};
+            port->ownership.Reset(port->buffer_labels, startIndex + i);
+        }
+        port->vo_cv.notify_all();
 
         presenter->RegisterVideoOutSurface(group, address);
         LOG_INFO(Lib_VideoOut, "buffers[{}] = {:#x}", i + startIndex, address);
@@ -262,7 +275,12 @@ int VideoOutDriver::UnregisterBuffers(VideoOutPort* port, s32 attributeIndex) {
             continue;
         }
         buffer.group_index = -1;
+        if (Shader::Tlou2::Enabled()) {
+            std::scoped_lock lk{port->vo_mutex};
+            port->ownership.Reset(port->buffer_labels, &buffer - port->buffer_slots.data());
+        }
     }
+    port->vo_cv.notify_all();
 
     return ORBIS_OK;
 }
@@ -607,6 +625,16 @@ void VideoOutDriver::Flip(const Request& req) {
         }
         --flip_status.flip_pending_num;
     }
+    port->flip_space.notify_one();
+
+    if (Shader::Tlou2::Enabled()) {
+        bool released;
+        {
+            std::scoped_lock label_lock{port->vo_mutex};
+            released = port->ownership.Present(port->buffer_labels, req.index, req.ticket);
+        }
+        if (released) port->vo_cv.notify_all();
+    }
 
     // Trigger flip events for the port.
     for (auto event : port->flip_events) {
@@ -616,18 +644,19 @@ void VideoOutDriver::Flip(const Request& req) {
                 static_cast<u64>(OrbisVideoOutInternalEventId::Flip),
                 Kernel::OrbisKernelEvent::Filter::VideoOut,
                 reinterpret_cast<void*>(static_cast<u64>(OrbisVideoOutInternalEventId::Flip) |
-                                        (req.flip_arg << 16)));
+                                        (static_cast<u64>(req.flip_arg) << 16)));
         }
     }
 
     if (Shader::Tlou2::Enabled()) {
+        ++TlouProgress::presented;
         static unsigned completed=0;
-        if (++completed<=8 || completed==60)
+        if (++completed<=24 || completed%120==0)
             std::fprintf(stderr,"TLOU2 flip done=%u index=%d previous=%d eop=%d\n",
                          completed,int(req.index),int(port->prev_index),int(req.eop));
     }
     // Reset prev flip label
-    if (port->prev_index != -1) {
+    if (!Shader::Tlou2::Enabled() && port->prev_index != -1) {
         port->buffer_labels[port->prev_index] = 0;
         port->SignalVoLabel();
     }
@@ -655,6 +684,14 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
                                 bool is_eop /*= false*/) {
     {
         std::unique_lock lock{port->port_mutex};
+        // A patched packet has already been accepted by GNM. Wait for a
+        // presentation slot instead of dropping its flip on a full queue.
+        if (is_eop && Shader::Tlou2::Enabled()) {
+            port->flip_space.wait(lock, [&] {
+                return !port->is_open || port->flip_status.flip_pending_num < 16;
+            });
+            if (!port->is_open) return false;
+        }
         if (index != -1 && port->flip_status.flip_pending_num > 16) {
             LOG_ERROR(Lib_VideoOut, "Flip queue is full");
             return false;
@@ -678,10 +715,17 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 }
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
+    u64 ticket = 0;
+    if (Shader::Tlou2::Enabled() && is_eop && index >= 0) {
+        std::scoped_lock label_lock{port->vo_mutex};
+        ticket = port->ownership.Acquire(port->buffer_labels, index);
+    }
     if (Shader::Tlou2::Enabled()) {
         static std::atomic<unsigned> seen{};
+        ++TlouProgress::prepared;
         const auto n=++seen;
-        if (n<=8 || n==60) std::fprintf(stderr,"TLOU2 flip prepare=%u index=%d eop=%d\n",n,int(index),int(is_eop));
+        if (n<=24 || n%120==0) std::fprintf(stderr,"TLOU2 flip prepare=%u index=%d eop=%d ticket=%llu\n",
+            n,int(index),int(is_eop),(unsigned long long)ticket);
     }
     Vulkan::Frame* frame;
     if (index == -1) {
@@ -701,6 +745,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             .flip_arg = flip_arg,
             .index = index,
             .eop = is_eop,
+            .ticket = ticket,
         });
     }
     request_cv.notify_one();

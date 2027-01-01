@@ -31,6 +31,7 @@ public:
     bool EnableStream(u32 stream_index);
     bool Start();
     bool Stop();
+    bool JumpToTime(u64 time);
     bool Pause();
     bool Resume();
     void SetAvSyncMode(AvPlayerAvSyncMode sync_mode);

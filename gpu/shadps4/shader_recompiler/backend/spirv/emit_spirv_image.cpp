@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/static_vector.hpp>
+#include "shader_recompiler/tlou2_gpu.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/microinstruction.h"
@@ -9,7 +10,32 @@
 namespace Shader::Backend::SPIRV {
 
 void EmitSetImageTableIndex(EmitContext& ctx, u32 handle, Id index) {
-    ctx.images[handle & 0xffff].table_index = index;
+    auto& texture = ctx.images[handle & 0xffff];
+    const auto& desc = ctx.info.images[handle & 0xffff];
+    texture.table_index = index;
+    if (Tlou2::Enabled() && desc.table.count && !desc.is_written) {
+        texture.table_valid = ctx.OpULessThan(ctx.U1[1], index, ctx.ConstU32(u32(desc.table.count)));
+        texture.table_index = ctx.OpSelect(ctx.U32[1], texture.table_valid, index, ctx.u32_zero_value);
+    }
+}
+
+// Keep the fetch itself in bounds even on divergent paths. Invalid reads
+// return zero, without turning the final real descriptor into a null sink.
+static Id CheckedTexel(EmitContext& ctx, u32 handle, Id rgba) {
+    const auto& texture = ctx.images[handle & 0xffff];
+    if (Sirit::ValidId(texture.table_valid)) {
+        const Id v=texture.table_valid;
+        const Id lanes=ctx.OpCompositeConstruct(ctx.U1[4],v,v,v,v);
+        rgba=ctx.OpSelect(ctx.F32[4],lanes,rgba,ctx.ConstF32(0.f,0.f,0.f,0.f));
+    }
+    const auto hash=ctx.info.pgm_hash;
+    if (Tlou2::Enabled() && !texture.is_integer &&
+        (Tlou2::HdrConsumer(hash) || Tlou2::FogShader(hash) || hash==0xc29dfed3ULL)) {
+        const Id bad=ctx.OpLogicalOr(ctx.U1[4],ctx.OpIsNan(ctx.U1[4],rgba),
+                                     ctx.OpIsInf(ctx.U1[4],rgba));
+        rgba=ctx.OpSelect(ctx.F32[4],bad,ctx.ConstF32(0.f,0.f,0.f,0.f),rgba);
+    }
+    return rgba;
 }
 
 static Id LoadGowImage(EmitContext& ctx, u32 handle) {
@@ -111,7 +137,7 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
     operands.AddOffset(ctx, offset);
     const Id sample = ctx.OpImageSampleImplicitLod(result_type, sampled_image, coords,
                                                    operands.mask, operands.operands);
-    return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
+    return CheckedTexel(ctx, handle, texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample);
 }
 
 Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod,
@@ -128,7 +154,7 @@ Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
     operands.AddOffset(ctx, offset);
     const Id sample = ctx.OpImageSampleExplicitLod(result_type, sampled_image, coords,
                                                    operands.mask, operands.operands);
-    return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
+    return CheckedTexel(ctx, handle, texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample);
 }
 
 Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id dref,
@@ -146,8 +172,8 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, 
     const Id sample = ctx.OpImageSampleDrefImplicitLod(result_type, sampled_image, coords, dref,
                                                        operands.mask, operands.operands);
     const Id sample_typed = texture.is_integer ? ctx.OpBitcast(ctx.F32[1], sample) : sample;
-    return ctx.OpCompositeConstruct(ctx.F32[4], sample_typed, ctx.f32_zero_value,
-                                    ctx.f32_zero_value, ctx.f32_zero_value);
+    return CheckedTexel(ctx,handle,ctx.OpCompositeConstruct(ctx.F32[4], sample_typed,
+                                    ctx.f32_zero_value, ctx.f32_zero_value, ctx.f32_zero_value));
 }
 
 Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id dref,
@@ -165,8 +191,8 @@ Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, 
     const Id sample = ctx.OpImageSampleDrefExplicitLod(result_type, sampled_image, coords, dref,
                                                        operands.mask, operands.operands);
     const Id sample_typed = texture.is_integer ? ctx.OpBitcast(ctx.F32[1], sample) : sample;
-    return ctx.OpCompositeConstruct(ctx.F32[4], sample_typed, ctx.f32_zero_value,
-                                    ctx.f32_zero_value, ctx.f32_zero_value);
+    return CheckedTexel(ctx,handle,ctx.OpCompositeConstruct(ctx.F32[4], sample_typed,
+                                    ctx.f32_zero_value, ctx.f32_zero_value, ctx.f32_zero_value));
 }
 
 Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
@@ -183,7 +209,7 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
     operands.AddOffset(ctx, offset, true);
     const Id texels = ctx.OpImageGather(result_type, sampled_image, coords, ctx.ConstU32(comp),
                                         operands.mask, operands.operands);
-    return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texels) : texels;
+    return CheckedTexel(ctx, handle, texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texels) : texels);
 }
 
 Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
@@ -199,7 +225,7 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
     operands.AddOffset(ctx, offset, true);
     const Id texels = ctx.OpImageDrefGather(result_type, sampled_image, coords, dref, operands.mask,
                                             operands.operands);
-    return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texels) : texels;
+    return CheckedTexel(ctx, handle, texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texels) : texels);
 }
 
 Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod, bool has_mips) {
@@ -253,7 +279,7 @@ Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id
     operands.AddOffset(ctx, offset);
     const Id sample = ctx.OpImageSampleExplicitLod(result_type, sampled_image, coords,
                                                    operands.mask, operands.operands);
-    return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
+    return CheckedTexel(ctx, handle, texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample);
 }
 
 Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod, Id ms) {
@@ -296,10 +322,11 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
             image_ptr = ctx.OpAccessChain(single_image_ptr_type, image_ptr, std::array{lod});
 #endif
         }
-        const Id image = ctx.OpLoad(texture.image_type, image_ptr);
+        const Id image = ctx.info.images[handle & 0xffff].table.count
+            ? LoadGowImage(ctx, handle) : ctx.OpLoad(texture.image_type, image_ptr);
         texel = ctx.OpImageRead(color_type, image, coords, operands.mask, operands.operands);
     }
-    return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texel) : texel;
+    return CheckedTexel(ctx, handle, texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texel) : texel);
 }
 
 void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod, Id ms,
@@ -318,7 +345,8 @@ void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id 
             ctx.TypePointer(spv::StorageClass::UniformConstant, texture.image_type);
         image_ptr = ctx.OpAccessChain(single_image_ptr_type, image_ptr, std::array{lod});
     }
-    const Id image = ctx.OpLoad(texture.image_type, image_ptr);
+    const Id image = ctx.info.images[handle & 0xffff].table.count
+            ? LoadGowImage(ctx, handle) : ctx.OpLoad(texture.image_type, image_ptr);
 #ifdef __ANDROID__
     // GOW 2018: prevent NaNs from propagating between compute passes.
     if (!texture.is_integer && ctx.sw_stage == SwStage::Compute) {

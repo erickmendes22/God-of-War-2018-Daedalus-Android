@@ -4,6 +4,7 @@
 #pragma once
 
 #include <bitset>
+#include "shader_recompiler/tlou2_gpu.h"
 
 #include "common/types.h"
 #include "shader_recompiler/backend/bindings.h"
@@ -48,6 +49,8 @@ struct ImageSpecialization {
     AmdGpu::ImageType type = AmdGpu::ImageType::Color2D;
     bool is_integer = false;
     bool is_storage = false;
+    bool tlou_packed_hdr = false;
+    bool tlou_single_mip = false;
     bool is_cube = false;
     bool is_srgb = false;
     AmdGpu::CompMapping dst_select{};
@@ -79,7 +82,7 @@ struct SamplerSpecialization {
  * after the first compilation of a module.
  */
 struct StageSpecialization {
-    static constexpr size_t MaxStageResources = 128;
+    static constexpr size_t MaxStageResources = NUM_BUFFERS + NUM_IMAGES + NUM_FMASKS;
 
     const Info* info{};
     RuntimeInfo runtime_info{};
@@ -115,6 +118,13 @@ struct StageSpecialization {
         spec.type = sharp.GetViewType(desc.is_array);
         spec.is_integer = AmdGpu::IsInteger(sharp.GetNumberFmt());
         spec.is_storage = desc.is_written;
+        // GuardHdrReads emits different IR for packed floats and ordinary float views.
+        spec.tlou_packed_hdr = Tlou2::HdrConsumer(current.pgm_hash) && Tlou2::Enabled() &&
+            !desc.is_depth && !desc.is_written && !desc.table.count && sharp &&
+            sharp.GetDataFmt() == AmdGpu::DataFormat::Format10_11_11 &&
+            sharp.GetNumberFmt() == AmdGpu::NumberFormat::Float;
+        spec.tlou_single_mip = Tlou2::HdrConsumer(current.pgm_hash) && Tlou2::Enabled() &&
+            !desc.is_written && !desc.table.count && sharp && sharp.NumLevels() == 1;
         spec.is_cube = sharp.IsCube();
         if (spec.is_storage) {
             spec.dst_select = sharp.DstSelect();
@@ -250,6 +260,9 @@ struct StageSpecialization {
             return false;
         }
 
+        if (Tlou2::HdrConsumer(info->pgm_hash) && Tlou2::Enabled() && bitset != other.bitset) {
+            return false;
+        }
         if (vs_attribs != other.vs_attribs) {
             return false;
         }

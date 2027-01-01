@@ -8,6 +8,7 @@
  *  - a timeout is a pointer to microseconds and is zeroed when the wait times out.
  * Everything is guarded by the flag's own mutex, so no caller needs external locking. */
 #include "runtime.h"
+#include "tlou2_wait.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,11 @@ typedef struct EventFlag {
     char name[32];
 } EventFlag;
 
+// Waiters remain linked until their owning thread has reacquired the lock.
+// Only a pending waiter can claim a signal or be canceled.
+static int pending_waiter(const Waiter *w) {
+    return !(w->ready || w->canceled || w->deleted);
+}
 static int condition_met(const EventFlag *e, const Waiter *w) {
     return w->wait_or ? (e->bits & w->bits) != 0 : (e->bits & w->bits) == w->bits;
 }
@@ -84,7 +90,7 @@ static ABI int32_t evf_delete(EventFlag *e) {
     if (!e) return SCE_ERR(E_SRCH);
     pthread_mutex_lock(&e->lock);
     e->deleted = 1;
-    for (Waiter *w = e->head; w; w = w->next) { w->deleted = 1; pthread_cond_signal(&w->cv); }
+    for (Waiter *w = e->head; w; w = w->next) { if (pending_waiter(w)) { w->deleted = 1; pthread_cond_signal(&w->cv); } }
     while (e->head) pthread_cond_wait(&e->destroy_cv, &e->lock);
     pthread_mutex_unlock(&e->lock);
     pthread_mutex_destroy(&e->lock);
@@ -97,7 +103,7 @@ static ABI int32_t evf_set(EventFlag *e, uint64_t pattern) {
     pthread_mutex_lock(&e->lock);
     e->bits |= pattern;
     for (Waiter *w = e->head; w; w = w->next) {
-        if (w->ready || !condition_met(e, w)) continue;
+        if (!pending_waiter(w) || !condition_met(e, w)) continue;
         w->result = e->bits;
         apply_clear(e, w);
         w->ready = 1;
@@ -117,10 +123,15 @@ static ABI int32_t evf_cancel(EventFlag *e, uint64_t pattern, int32_t *num_waite
     if (!e) return SCE_ERR(E_SRCH);
     pthread_mutex_lock(&e->lock);
     int count = 0;
-    for (Waiter *w = e->head; w; w = w->next) ++count;
+    for (Waiter *w = e->head; w; w = w->next) {
+        if (!pending_waiter(w)) continue;
+        ++count;
+        w->result = pattern;
+        w->canceled = 1;
+        pthread_cond_signal(&w->cv);
+    }
     if (num_waiters) *num_waiters = count;
     e->bits = pattern;
-    for (Waiter *w = e->head; w; w = w->next) { w->result = pattern; w->canceled = 1; pthread_cond_signal(&w->cv); }
     pthread_mutex_unlock(&e->lock);
     return 0;
 }
@@ -150,7 +161,11 @@ static int evf_wait_common(EventFlag *e, uint64_t pattern, uint32_t mode, uint64
     w.bits = pattern;
     pthread_mutex_lock(&e->lock);
     if (e->deleted) { pthread_mutex_unlock(&e->lock); return SCE_ERR(E_ACCES); }
-    if (!e->multi && e->head) { pthread_mutex_unlock(&e->lock); return SCE_ERR(E_PERM); }
+    if (!e->multi) {
+        for (Waiter *it=e->head; it; it=it->next) {
+            if (pending_waiter(it)) { pthread_mutex_unlock(&e->lock); return SCE_ERR(E_PERM); }
+        }
+    }
     if (condition_met(e, &w)) {
         if (result) *result = e->bits;
         apply_clear(e, &w);
@@ -160,6 +175,7 @@ static int evf_wait_common(EventFlag *e, uint64_t pattern, uint32_t mode, uint64
     if (poll) { if (result) *result = e->bits; pthread_mutex_unlock(&e->lock); return SCE_ERR(E_BUSY); }
     pthread_cond_init(&w.cv, NULL);
     queue_add(e, &w);
+    tlou_wait_begin(timeout_us ? "event-timed" : "event", (uintptr_t)e, pattern);
     int timed_out = 0;
     if (!timeout_us) {
         while (!(w.ready || w.canceled || w.deleted)) pthread_cond_wait(&w.cv, &e->lock);
@@ -175,6 +191,7 @@ static int evf_wait_common(EventFlag *e, uint64_t pattern, uint32_t mode, uint64
                 !(w.ready || w.canceled || w.deleted)) { timed_out = 1; break; }
         }
     }
+    tlou_wait_end();
     queue_remove(e, &w);
     int32_t status = 0;
     if (timed_out) {

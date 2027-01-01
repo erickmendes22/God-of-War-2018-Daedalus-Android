@@ -71,25 +71,68 @@ body=raster.split('bool Rasterizer::IsComputeMetaClear',1)[1].split('\n}',1)[0]
 test=r"""
 #include <cassert>
 #include <vector>
+#include <cstring>
+#include "video_core/renderer_vulkan/tlou2_transfer.h"
+using namespace Vulkan;
+using u64=uint64_t;
+using u32=unsigned;
+namespace AmdGpu {
+enum class DataFormat {Format32, Format32_32, Format32_32_32_32};
+struct Buffer {
+    uint64_t base_address;
+    uint32_t num_records;
+    uint32_t stride:16,swizzle_enable:1,add_tid_enable:1;
+    unsigned GetStride() const {return stride;}
+    unsigned GetSize() const {return stride*num_records;}
+};
+}
+struct Regs { u32 dim_x=1,dim_y=1,dim_z=1; struct {u32 full=64;} num_thread_x; } regs_mock;
+const auto& CsRegs() {return regs_mock;}
 #include "shader_recompiler/tlou2_gpu.h"
 namespace Shader { enum class SwStage { Compute }; }
 using VAddr=unsigned long;
+using u32=unsigned;
 struct Info;
 struct Desc {
     VAddr base_address;
+    unsigned width=15, height=7;
+    unsigned GetSize() const {return 512;}
+    unsigned num_records=64,swizzle_enable=0,add_tid_enable=0;
+    AmdGpu::DataFormat GetDataFmt() const {return channels==4 ? AmdGpu::DataFormat::Format32_32_32_32 : AmdGpu::DataFormat::Format32_32;}
+    unsigned channels=2; unsigned GetStride() const {return 4*channels;}
+    explicit operator bool() const {return base_address!=0;}
     bool is_written=true;
     bool IsSpecial() const {return false;}
     Desc GetSharp(const Info&) const {return *this;}
 };
-struct Info {std::vector<Desc> buffers; bool has_bitwise_xor=false;};
+struct Info {std::vector<Desc> buffers; bool has_bitwise_xor=false; unsigned long long pgm_hash=1; std::vector<Desc> images;
+    std::array<u32,16> ud{};
+    const auto& UserData() const {return ud;}
+};
 struct Pipeline {
     Info info;
     bool IsCompute() const {return true;}
     const Info& GetStage(Shader::SwStage) const {return info;}
 };
 struct {
+    unsigned forgotten=0;
+    unsigned copied=0,cleared=0;
+    bool CopyHtile(VAddr from,VAddr to,u64 bytes) {
+        assert(from==128 && to==256 && bytes==512);
+        ++copied; return true;
+    }
+    void ForgetCopiedMeta(VAddr) {}
+    unsigned TrackHtileWrite(VAddr a,u64 bytes,bool depth,bool){
+        if(a!=4) return 0;
+        if(depth){assert(bytes==512);++cleared;return 1;}
+        ++forgotten;return 2;
+    }
+    unsigned slices=0;
+    bool ClearHtileSlice(VAddr a,unsigned n,unsigned x,unsigned y){
+        assert(a==4 && n==512 && x==16 && y==8); ++slices; return true;
+    }
     int hits=0;
-    bool IsMeta(VAddr a){return a==1||a==2;}
+    bool IsMeta(VAddr a){return a==1||a==2||a==4;}
     bool ClearMeta(VAddr a){if(!IsMeta(a)) return false; ++hits; return true;}
 } texture_cache;
 #define LOG_TRACE(...)
@@ -104,8 +147,39 @@ int main(int argc,char**) {
     p.info.buffers[2].is_written=false;
     assert(!skip(&p) && !texture_cache.hits);
     p.info.buffers[2].is_written=true;
+    p.info.buffers[0]={4};
     p.info.has_bitwise_xor=true;
     assert(!skip(&p) && !texture_cache.hits);
+    assert(texture_cache.forgotten==unsigned(active));
+    if(active) {
+        p.info.buffers={{4}}; p.info.images={{5}};
+        assert(!skip(&p) && texture_cache.forgotten==1);
+        p.info.pgm_hash=0x62739333669232afULL;
+        assert(!skip(&p) && texture_cache.slices==1 && texture_cache.forgotten==1);
+        p.info.images.clear();
+        for (auto hash : {0x627393333f83e122ULL,0x62739333d86617c5ULL}) {
+            p.info.pgm_hash=hash;
+            p.info.buffers[0].channels=TlouTransfer::FillWords(hash);
+            p.info.buffers[0].num_records=128/p.info.buffers[0].channels;
+            auto& ud=p.info.ud;
+            ud.fill(0);
+            assert(!skip(&p) && texture_cache.forgotten==1+texture_cache.cleared);
+            ud[4+TlouTransfer::FillWords(hash)]=64;
+            ud[4]=ud[5]=0xfffffff0u;
+            if (TlouTransfer::FillWords(hash)==4) ud[6]=ud[7]=ud[4];
+            const auto c=texture_cache.cleared;
+            assert(!skip(&p) && texture_cache.cleared==c+1);
+            ud[4]=0;
+            assert(!skip(&p) && texture_cache.forgotten==c+2);
+        }
+        p.info.pgm_hash=0x62739333245fd8c5ULL;
+        AmdGpu::Buffer pair[]={{128,64,8},{256,64,8}};
+        std::memcpy(p.info.ud.data(),pair,sizeof(pair));
+        p.info.ud[8]=64;
+        assert(!skip(&p) && texture_cache.copied==1);
+        p.info.ud[8]=63;
+        assert(!skip(&p) && texture_cache.copied==1);
+    }
 }
 """
 import os

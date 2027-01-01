@@ -94,6 +94,48 @@ constexpr static std::array DescriptorHeapSizes = {
     vk::DescriptorPoolSize{vk::DescriptorType::eSampler, 1024},
 };
 
+// Alpha-only targets stored in R (TLOU2-ARM-Launcher a1903eef).
+static AmdGpu::BlendControl BlendOf(const AmdGpu::ColorBuffer& col_buf,
+                                    const AmdGpu::BlendControl& blend) {
+    if (!Shader::Tlou2::Enabled() || !blend.enable || AmdGpu::NumComponents(col_buf.GetDataFmt()) != 1 ||
+        col_buf.Swizzle().Map(0) != 3) {
+        return blend;
+    }
+    using Factor = AmdGpu::BlendControl::BlendFactor;
+    // What a factor of the alpha equation means for the red channel. The shader gives alpha in its
+    // last component as well, so factors with the alpha of the source stay.
+    const auto factor = [](Factor value) {
+        switch (value) {
+        case Factor::SrcColor:
+            return Factor::SrcAlpha;
+        case Factor::OneMinusSrcColor:
+            return Factor::OneMinusSrcAlpha;
+        case Factor::DstAlpha:
+            return Factor::DstColor;
+        case Factor::OneMinusDstAlpha:
+            return Factor::OneMinusDstColor;
+        case Factor::SrcAlphaSaturate:
+            return Factor::One;
+        case Factor::ConstantColor:
+            return Factor::ConstantAlpha;
+        case Factor::OneMinusConstantColor:
+            return Factor::OneMinusConstantAlpha;
+        case Factor::Src1Color:
+            return Factor::Src1Alpha;
+        case Factor::InvSrc1Color:
+            return Factor::InvSrc1Alpha;
+        default:
+            return value;
+        }
+    };
+    const bool is_separate = blend.separate_alpha_blend != 0;
+    AmdGpu::BlendControl red = blend;
+    red.color_src_factor = factor(is_separate ? blend.alpha_src_factor : blend.color_src_factor);
+    red.color_dst_factor = factor(is_separate ? blend.alpha_dst_factor : blend.color_dst_factor);
+    red.color_func = is_separate ? blend.alpha_func : blend.color_func;
+    return red;
+}
+
 static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl) {
     u32 num_outputs = 0;
 
@@ -522,6 +564,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_lds_barriers = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
                               instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
+        .packed_buffer_offsets = instance.StorageMinAlignment() <= 16,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
@@ -1154,7 +1197,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
 
         // Fill color blending information
         if (regs.blend_control[cb].enable && !col_buf.info.blend_bypass) {
-            key.blend_controls[cb] = regs.blend_control[cb];
+            key.blend_controls[cb] = BlendOf(col_buf, regs.blend_control[cb]);
         }
 
         // Apply swizzle to target mask

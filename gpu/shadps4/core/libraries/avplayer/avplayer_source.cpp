@@ -334,9 +334,53 @@ bool AvPlayerSource::Stop() {
     m_pause_duration = {};
 
     m_is_paused = false;
+    m_seek_notice = false;
+    m_seek_paused_frame = false;
+    m_audio_target = 0;
+    m_video_target = 0;
     m_is_eof = false;
 
     return true;
+}
+
+bool AvPlayerSource::JumpToTime(u64 time) {
+    std::unique_lock lock(m_state_mutex);
+    if (!HasRunningThreads() || !m_avformat_context || (m_duration && time > m_duration) ||
+        time > 0x7fffffffu || (!m_video_stream_index && !m_audio_stream_index)) return false;
+    m_seeking = true;
+    m_video_decoder_thread.Stop();
+    m_audio_decoder_thread.Stop();
+    m_demuxer_thread.Stop();
+    const int index = m_video_stream_index ? *m_video_stream_index : *m_audio_stream_index;
+    const auto stamp = av_rescale_q(static_cast<s64>(time), AVRational{1, 1000},
+                                    m_avformat_context->streams[index]->time_base);
+    const bool ok = av_seek_frame(m_avformat_context.get(), index, stamp, AVSEEK_FLAG_BACKWARD) >= 0;
+    if (ok) {
+        // Reuse only buffers the guest has not yet received.
+        while (auto f = m_video_frames.Pop()) m_video_buffers.Push(std::move(f->buffer));
+        while (auto f = m_audio_frames.Pop()) m_audio_buffers.Push(std::move(f->buffer));
+        m_audio_packets.Clear();
+        m_video_packets.Clear();
+        if (m_video_codec_context) avcodec_flush_buffers(m_video_codec_context.get());
+        if (m_audio_codec_context) avcodec_flush_buffers(m_audio_codec_context.get());
+        m_video_target = m_video_stream_index ? time : 0;
+        m_audio_target = m_audio_stream_index ? time : 0;
+        const auto now = m_is_paused ? m_pause_time : std::chrono::high_resolution_clock::now();
+        m_start_time = now - std::chrono::milliseconds(time);
+        m_pause_duration = {};
+        m_last_audio_ts.reset();
+        m_last_data_time.reset();
+        m_seek_paused_frame = m_is_paused && m_video_stream_index.has_value();
+        m_seek_notice = true;
+        if (m_is_paused && !m_video_stream_index && m_seek_notice.exchange(false))
+            m_state.OnWarning(ORBIS_AVPLAYER_ERROR_WAR_JUMP_COMPLETE);
+    }
+    m_is_eof = false;
+    m_seeking = false;
+    m_video_decoder_thread.Run([this](std::stop_token stop) { VideoDecoderThread(stop); });
+    m_audio_decoder_thread.Run([this](std::stop_token stop) { AudioDecoderThread(stop); });
+    m_demuxer_thread.Run([this](std::stop_token stop) { DemuxerThread(stop); });
+    return ok;
 }
 
 void AvPlayerSource::Pause() {
@@ -364,7 +408,7 @@ bool AvPlayerSource::GetVideoData(AvPlayerFrameInfo& video_info) {
 }
 
 bool AvPlayerSource::GetVideoData(AvPlayerFrameInfoEx& video_info) {
-    if (!IsActive() || m_is_paused) {
+    if (!IsActive() || (m_is_paused && !m_seek_paused_frame)) {
         return false;
     }
 
@@ -375,7 +419,7 @@ bool AvPlayerSource::GetVideoData(AvPlayerFrameInfoEx& video_info) {
     const auto current_time = CurrentTime();
     const auto& new_frame = m_video_frames.Front();
     if (m_state.GetSyncMode() == AvPlayerAvSyncMode::Default) {
-        if (new_frame.info.timestamp > current_time) {
+        if (!m_seek_paused_frame && new_frame.info.timestamp > current_time) {
             return false;
         }
     }
@@ -390,6 +434,8 @@ bool AvPlayerSource::GetVideoData(AvPlayerFrameInfoEx& video_info) {
     video_info = frame->info;
 
     m_current_video_frame = std::move(frame);
+    m_seek_paused_frame = false;
+    if (m_seek_notice.exchange(false)) m_state.OnWarning(ORBIS_AVPLAYER_ERROR_WAR_JUMP_COMPLETE);
     return true;
 }
 
@@ -420,6 +466,7 @@ bool AvPlayerSource::GetAudioData(AvPlayerFrameInfo& audio_info) {
     audio_info.details.audio.size = frame->info.details.audio.size;
     audio_info.details.audio.channel_count = frame->info.details.audio.channel_count;
     m_current_audio_frame = std::move(frame);
+    if (m_seek_notice.exchange(false)) m_state.OnWarning(ORBIS_AVPLAYER_ERROR_WAR_JUMP_COMPLETE);
     return true;
 }
 
@@ -599,6 +646,7 @@ void AvPlayerSource::DemuxerThread(std::stop_token stop) {
     m_video_buffers_cv.Notify();
     m_audio_buffers_cv.Notify();
 
+    if (m_seeking || stop.stop_requested()) return;
     m_video_decoder_thread.Join();
     m_audio_decoder_thread.Join();
     m_state.OnEOF();
@@ -739,6 +787,12 @@ void AvPlayerSource::VideoDecoderThread(std::stop_token stop) {
                     return;
                 }
             } else {
+                if (const auto target = m_video_target.load()) {
+                    const auto tb = m_avformat_context->streams[*m_video_stream_index]->time_base;
+                    if (up_frame->best_effort_timestamp != AV_NOPTS_VALUE &&
+                        FrameTimestampMillis(*up_frame, tb) < target) continue;
+                    m_video_target = 0;
+                }
                 auto buffer = m_video_buffers.Pop();
                 if (!buffer.has_value()) {
                     // Video buffers queue was cleared. This means that player was stopped.
@@ -862,6 +916,12 @@ void AvPlayerSource::AudioDecoderThread(std::stop_token stop) {
                     return;
                 }
             } else {
+                if (const auto target = m_audio_target.load()) {
+                    const auto tb = m_avformat_context->streams[*m_audio_stream_index]->time_base;
+                    if (up_frame->best_effort_timestamp != AV_NOPTS_VALUE &&
+                        FrameTimestampMillis(*up_frame, tb) < target) continue;
+                    m_audio_target = 0;
+                }
                 auto buffer = m_audio_buffers.Pop();
                 if (!buffer.has_value()) {
                     // Audio buffers queue was cleared. This means that player was stopped.

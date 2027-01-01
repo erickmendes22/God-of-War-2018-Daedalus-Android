@@ -61,7 +61,7 @@ internal fun NordicStart(busy:Boolean, play:()->Unit, graphics:()->Unit, driver:
                     Text("PART II",color=colors.gold,fontWeight=FontWeight.Bold,fontSize=17.sp,letterSpacing=6.sp)
                 }
                 Row(Modifier.fillMaxWidth().padding(22.dp),horizontalArrangement=Arrangement.SpaceBetween){
-                    Text("DAEDALUS   /   R16",color=colors.gold,letterSpacing=2.sp,fontSize=13.sp,fontWeight=FontWeight.Bold)
+                    Text("DAEDALUS   /   R45",color=colors.gold,letterSpacing=2.sp,fontSize=13.sp,fontWeight=FontWeight.Bold)
                     Text(context.resources.configuration.locales[0].toLanguageTag().uppercase(),color=Color.White,
                         modifier=Modifier.clickable(onClick=language),fontSize=12.sp)
                 }

@@ -137,6 +137,7 @@ public:
     /// Runs `signal` after the guest memory copies issued so far, without waiting here.
     static void SyncSrtRead(void* self, uint64_t address, uint64_t bytes);
     void SignalAfterGpu(std::function<void()> signal) {
+        texture_cache.PublishFenceReadbacks();
         scheduler.SignalAfterGpu(std::move(signal));
     }
     void SignalAfterHostCopies(std::function<void()> signal) {
@@ -376,9 +377,9 @@ private:
     using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
     std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
     std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
-    boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES * 12> image_infos;
+    boost::container::static_vector<vk::DescriptorImageInfo, 2048> image_infos;
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
-    boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES * 12> bound_images;
+    boost::container::static_vector<VideoCore::ImageId, 2048> bound_images;
     struct BoundBuffer {
         const VideoCore::Buffer* buffer;
         u64 offset;
@@ -414,8 +415,8 @@ private:
     std::array<ImageDescCacheEntry, 4096> image_desc_cache{};
     u64 desc_use_counter = 0;
     /// Entries replacing pinned cache slots during one BindTextures call.
-    boost::container::static_vector<ImageDescCacheEntry, Shader::NUM_IMAGES * 6> image_desc_overflow;
-    boost::container::static_vector<VideoCore::TextureCache::ImageDesc, Shader::NUM_IMAGES * 12> image_desc_storage;
+    boost::container::static_vector<ImageDescCacheEntry, 1024> image_desc_overflow;
+    boost::container::static_vector<VideoCore::TextureCache::ImageDesc, 2048> image_desc_storage;
     u64 bind_epoch = 0;
     // gow3: render/depth target lookups memoized by their raw register bytes while image
     // registrations are unchanged (the descriptions depend only on those registers).
@@ -453,7 +454,7 @@ private:
                                                               const Shader::ImageResource& res) {
         return CachedImageDescEntry(sharp, res).desc;
     }
-    boost::container::static_vector<ImageBindingInfo, Shader::NUM_IMAGES * 6> image_bindings;
+    boost::container::static_vector<ImageBindingInfo, 1024> image_bindings;
     struct VertexBinds {
         VertexInputs<vk::VertexInputAttributeDescription2EXT> attributes;
         VertexInputs<vk::VertexInputBindingDescription2EXT> bindings;
@@ -498,7 +499,7 @@ private:
     /// Draws whose textures the helper bound completely, partly or not at all (GOW3_FRAME_STATS).
     u64 helper_full = 0, helper_partial = 0, helper_serial = 0;
     /// The memoized cache entry of each image binding (FindImage memo taken), else null.
-    boost::container::static_vector<ImageDescCacheEntry*, Shader::NUM_IMAGES * 6> image_binding_entries;
+    boost::container::static_vector<ImageDescCacheEntry*, 1024> image_binding_entries;
     bool fault_process_pending{};
     bool attachment_feedback_loop{};
     bool needs_barrier{};

@@ -440,10 +440,11 @@ index ae0103a..2f593b6 100644
      std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
      for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
          const auto& cb = render_state.color_attachments[i];
-@@ -606,13 +632,23 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
+@@ -606,15 +632,25 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
 
      ImGui::Core::TextureManager::Submit();
      const auto ready = sample_submit ? SubmitClock::now() : submit_start;
+     ++TlouProgress::submitted;
 -    auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
 +    const auto queue140 = instance.GetGraphicsQueue();
 +    Gow140::Entry trace140{"draw", reinterpret_cast<uintptr_t>(static_cast<VkQueue>(queue140)),
@@ -457,6 +458,7 @@ index ae0103a..2f593b6 100644
 +    Gow140::Checked(trace140, [&] {
 +        return queue140.submit(submit_info, info.fence);
 +    });
+     ++TlouProgress::returned;
      if (sample_submit) {
          const auto us = [](auto dt) { return std::chrono::duration<double,std::micro>(dt).count(); };
          GpuProfiler::Get()->NoteSubmit(us(recorded - submit_start), us(copied - recorded),

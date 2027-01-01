@@ -10,12 +10,15 @@
 #include <deque>
 #include <coroutine>
 #include <exception>
+#include <cstdio>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <semaphore>
 #include <span>
 #include <thread>
 #include <vector>
+#include <memory>
 #include <queue>
 
 #include "common/assert.h"
@@ -102,12 +105,57 @@ public:
     void SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb);
     void SubmitAsc(u32 gnm_vqid, std::span<const u32> acb);
 
+    // Only affect future batches. Previously issued barriers retain their tickets.
+    void SetWaitFreeSubmit(bool enabled) {
+        std::scoped_lock lk{submit_mutex};
+        wait_free_submit = enabled;
+    }
+
     void SubmitDone() noexcept {
         std::scoped_lock lk{submit_mutex};
         mapped_queues[GfxQueueId].ccb_buffer_offset = 0;
         mapped_queues[GfxQueueId].dcb_buffer_offset = 0;
+        // Publish the boundary under the same lock as both the wait predicate
+        // and the consumer's snapshot. An older idle IRQ cannot retire this batch.
+        ++issued_boundary;
+        if (!wait_free_submit && !IsGpuIdle()) blocked_until = issued_boundary;
+        // A wait-free batch ends at its own last graphics submission.
+        // Never overtake a preceding conventional (global idle) boundary.
+        if (wait_free_submit && (!submit_done || (!frame_ends.empty() &&
+            frame_ends.back().second == issued_boundary - 1))) {
+            frame_ends.emplace(gfx_submitted, issued_boundary);
+        }
         submit_done = true;
         submit_cv.notify_one();
+    }
+
+    // GpuComm only. A graphics boundary does not signal GPU idle or
+    // complete any compute label. Coalesce only already decoded frames.
+    u64 TakeReadyFrame() {
+        std::scoped_lock lk{submit_mutex};
+        u64 result{};
+        while (!frame_ends.empty() && frame_ends.front().first <= gfx_finished) {
+            result = frame_ends.front().second;
+            frame_ends.pop();
+        }
+        if (result && result == issued_boundary) submit_done = false;
+        return result;
+    }
+
+    bool SubmitsAllowed() {
+        std::scoped_lock lk{submit_mutex};
+        return completed_boundary >= blocked_until;
+    }
+
+    void WaitSubmitBoundary() {
+        std::unique_lock lk{submit_mutex};
+        while (!boundary_cv.wait_for(lk, std::chrono::seconds(2),
+                                     [this] { return completed_boundary >= blocked_until; })) {
+            std::fprintf(stderr, "TLOU2 submit wait issued=%llu completed=%llu blocked=%llu jobs=%u commands=%u pending=%d\n",
+                         (unsigned long long)issued_boundary, (unsigned long long)completed_boundary,
+                         (unsigned long long)blocked_until, num_submits.load(), num_commands.load(),
+                         int(submit_done.load()));
+        }
     }
 
     void WaitGpuIdle() noexcept {
@@ -181,13 +229,12 @@ public:
     }
 
     struct AscQueueInfo {
-        static constexpr size_t Pm4BufferSize = 1024;
         VAddr map_addr;
         u32* read_addr;
         u32 ring_size_dw;
         u32 pipe_id;
-        std::array<u32, Pm4BufferSize> tmp_packet;
-        u32 tmp_dwords;
+        std::vector<u32> tmp_packet{};
+        u32 tmp_dwords{};
     };
     Common::SlotVector<AscQueueInfo> asc_queues{};
 
@@ -204,6 +251,8 @@ public:
 private:
     struct Task {
         struct promise_type {
+            // Submission data must survive queue offset resets and coroutine suspension.
+            std::unique_ptr<u32[]> gfx_words;
             auto get_return_object() {
                 Task task{};
                 task.handle = std::coroutine_handle<promise_type>::from_promise(*this);
@@ -236,7 +285,8 @@ private:
 
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
-    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb, u64 seq = NoSeq);
+    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb, u64 seq = NoSeq,
+                         std::span<const u32> original = {});
     Task ProcessCeUpdate(std::span<const u32> ccb);
     template <bool is_indirect = false>
     Task ProcessCompute(std::span<const u32> acb, u32 vqid);
@@ -255,6 +305,8 @@ private:
     };
     std::array<GpuQueue, NumTotalQueues> mapped_queues{};
     ReadyQueues127 ready_queues;
+    // ASC producers can publish while a long graphics IB is being decoded.
+    std::atomic<bool> compute_arrived{};
 
     VAddr indirect_args_addr{};
     u32 num_counter_pairs{};
@@ -294,6 +346,12 @@ private:
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
     std::condition_variable idle_cv;
+    std::condition_variable boundary_cv;
+    u64 gfx_submitted{}; // submit_mutex
+    u64 gfx_finished{};  // GpuComm only
+    std::queue<std::pair<u64,u64>> frame_ends; // submit_mutex
+    bool wait_free_submit{}; // protected by submit_mutex
+    u64 issued_boundary{}, completed_boundary{}, blocked_until{};
 
     // Only GpuComm decrements the count. A non-final completion cannot
     // satisfy WaitGpuIdle. Serialize the final wake with its predicate check.

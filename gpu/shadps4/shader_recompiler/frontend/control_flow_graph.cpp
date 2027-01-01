@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include "shader_recompiler/frontend/tlou2_mask.h"
+#include "shader_recompiler/tlou2_gpu.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
@@ -103,7 +105,7 @@ static std::optional<u32> ResolveSetPcTarget(std::span<const GcnInst> list, u32 
 
 static constexpr size_t LabelReserveSize = 32;
 
-CFG::CFG(Common::ObjectPool<Block>& block_pool_, std::span<const GcnInst> inst_list_)
+CFG::CFG(Common::ObjectPool<Block>& block_pool_, std::span<GcnInst> inst_list_)
     : block_pool{block_pool_}, inst_list{inst_list_} {
     index_to_pc.resize(inst_list.size() + 1);
     labels.reserve(LabelReserveSize);
@@ -211,6 +213,16 @@ void CFG::SplitDivergenceScopes() {
                         --curr_end;
                     }
 
+                    if (Shader::Tlou2::Enabled()) {
+                        const auto moved = HoistServedMask(inst_list, index_to_pc, curr_begin, curr_end);
+                        curr_begin += moved;
+                        if (moved) {
+                            static std::atomic_uint reports{};
+                            if (reports.fetch_add(1) < 12)
+                                std::fprintf(stderr,"TLOU2 scalar mask moved=%u pc=%u\n",
+                                             moved, index_to_pc[curr_begin]);
+                        }
+                    }
                     // Create a new block for the divergence scope.
                     Block* block = block_pool.Create();
                     block->begin = index_to_pc[curr_begin];

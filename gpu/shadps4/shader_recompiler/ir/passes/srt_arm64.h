@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -9,8 +11,112 @@ namespace Shader::Arm64Srt {
 enum SrtOp : std::uint32_t {
     OpEnd, OpPushImm, OpPushDyn, OpPop, OpCopyImm, OpCopyDyn, OpUserData, OpFlat,
     OpImm, OpAdd, OpSub, OpMul, OpShl, OpShr, OpAnd, OpOr, OpXor, OpNot,
-    OpUMin, OpUMax, OpBitFieldUExtract, OpFindILsb32,
+    OpUMin, OpUMax, OpBitFieldUExtract, OpFindILsb32, OpSMin, OpSMax,
+    OpUMulHi, OpFloatToSigned, OpSignedToFloat, OpUnsignedToFloat,
+    // Portable-only expressions. The native walker falls back on unfamiliar ops.
+    OpFPFloor32,
+    OpFPTrunc32,
+    OpFPAbs32,
+    OpFPNeg32,
+    OpFPAdd32,
+    OpFPSub32,
+    OpFPMul32,
+    OpFPMin32,
+    OpFPMax32,
+    OpFPFma32,
+    OpSelectF32,
+    OpSelectU32,
+    OpIEqual32,
+    OpINotEqual32,
+    OpULessThan32,
+    OpUGreaterThan32,
+    OpULessThanEqual32,
+    OpUGreaterThanEqual32,
+    OpLogicalNot,
+    OpLogicalAnd,
+    OpLogicalOr,
+    OpHalfToFloat, OpFloatToHalf, OpSaturate,
+    OpFloatToUnsigned, OpSLessThan32, OpSGreaterThan32, OpSLessThanEqual32, OpSGreaterThanEqual32,
+
 };
+// Evaluate typed SRT offsets on bit patterns, preserving NaNs in selects.
+inline bool EvaluateOffset(uint32_t op, uint32_t* values, uint32_t& count) {
+    unsigned arity;
+    switch (op) {
+    case OpFloatToUnsigned: case OpHalfToFloat: case OpFloatToHalf: case OpSaturate:
+    case OpFPFloor32: arity = 1; break;
+    case OpFPTrunc32: arity = 1; break;
+    case OpFPAbs32: arity = 1; break;
+    case OpFPNeg32: arity = 1; break;
+    case OpFPAdd32: arity = 2; break;
+    case OpFPSub32: arity = 2; break;
+    case OpFPMul32: arity = 2; break;
+    case OpFPMin32: arity = 2; break;
+    case OpFPMax32: arity = 2; break;
+    case OpFPFma32: arity = 3; break;
+    case OpSelectF32: arity = 3; break;
+    case OpSelectU32: arity = 3; break;
+    case OpIEqual32: arity = 2; break;
+    case OpINotEqual32: arity = 2; break;
+    case OpSLessThan32: case OpSGreaterThan32: case OpSLessThanEqual32: case OpSGreaterThanEqual32:
+    case OpULessThan32: arity = 2; break;
+    case OpUGreaterThan32: arity = 2; break;
+    case OpULessThanEqual32: arity = 2; break;
+    case OpUGreaterThanEqual32: arity = 2; break;
+    case OpLogicalNot: arity = 1; break;
+    case OpLogicalAnd: arity = 2; break;
+    case OpLogicalOr: arity = 2; break;
+    default: return false;
+    }
+    if (count < arity) return false;
+    uint32_t* v = values + count - arity;
+    const float a = std::bit_cast<float>(v[0]);
+    const float b = arity >= 2 ? std::bit_cast<float>(v[1]) : 0.f;
+    const float c = arity >= 3 ? std::bit_cast<float>(v[2]) : 0.f;
+    switch (op) {
+    case OpFloatToUnsigned:
+        v[0] = !(a>0.f) ? 0u : a>=4294967296.f ? 0xffffffffu : uint32_t(a);
+        break;
+    case OpSLessThan32: v[0] = std::bit_cast<int32_t>(v[0]) < std::bit_cast<int32_t>(v[1]); break;
+    case OpSGreaterThan32: v[0] = std::bit_cast<int32_t>(v[0]) > std::bit_cast<int32_t>(v[1]); break;
+    case OpSLessThanEqual32: v[0] = std::bit_cast<int32_t>(v[0]) <= std::bit_cast<int32_t>(v[1]); break;
+    case OpSGreaterThanEqual32: v[0] = std::bit_cast<int32_t>(v[0]) >= std::bit_cast<int32_t>(v[1]); break;
+    case OpHalfToFloat:
+        v[0] = std::bit_cast<uint32_t>(float(std::bit_cast<_Float16>(uint16_t(v[0]))));
+        break;
+    case OpFloatToHalf:
+        v[0] = std::bit_cast<uint16_t>(static_cast<_Float16>(a));
+        break;
+    case OpSaturate:
+        v[0] = std::bit_cast<uint32_t>(std::fmin(1.f, std::fmax(0.f,a)));
+        break;
+    case OpFPFloor32: v[0] = std::bit_cast<uint32_t>(std::floor(a)); break;
+    case OpFPTrunc32: v[0] = std::bit_cast<uint32_t>(std::trunc(a)); break;
+    case OpFPAbs32: v[0] = std::bit_cast<uint32_t>(std::fabs(a)); break;
+    case OpFPNeg32: v[0] = std::bit_cast<uint32_t>(-a); break;
+    case OpFPAdd32: v[0] = std::bit_cast<uint32_t>(a+b); break;
+    case OpFPSub32: v[0] = std::bit_cast<uint32_t>(a-b); break;
+    case OpFPMul32: v[0] = std::bit_cast<uint32_t>(a*b); break;
+    case OpFPMin32: v[0] = std::bit_cast<uint32_t>(std::fmin(a,b)); break;
+    case OpFPMax32: v[0] = std::bit_cast<uint32_t>(std::fmax(a,b)); break;
+    case OpFPFma32: v[0] = std::bit_cast<uint32_t>(std::fma(a,b,c)); break;
+    case OpSelectF32: v[0] = v[0] ? v[1] : v[2]; break;
+    case OpSelectU32: v[0] = v[0] ? v[1] : v[2]; break;
+    case OpIEqual32: v[0] = v[0] == v[1]; break;
+    case OpINotEqual32: v[0] = v[0] != v[1]; break;
+    case OpULessThan32: v[0] = v[0] < v[1]; break;
+    case OpUGreaterThan32: v[0] = v[0] > v[1]; break;
+    case OpULessThanEqual32: v[0] = v[0] <= v[1]; break;
+    case OpUGreaterThanEqual32: v[0] = v[0] >= v[1]; break;
+    case OpLogicalNot: v[0] = !v[0]; break;
+    case OpLogicalAnd: v[0] = v[0] && v[1]; break;
+    case OpLogicalOr: v[0] = v[0] || v[1]; break;
+    default: return false;
+    }
+    count -= arity - 1;
+    return true;
+}
+
 constexpr std::uint32_t OpZeroed = 0x80000000u, SrtMagic = 0x42545253u;
 constexpr std::uint32_t MaxDepth = 64, MaxValues = 32;
 
@@ -93,6 +199,16 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
             emit(0x7100807fu); // cmp w3, #32
             emit(0x5a9f1063u); // csinv w3, w3, wzr, ne
             store(3, count - 1);
+        } else if (op == OpFloatToSigned || op == OpSignedToFloat || op == OpUnsignedToFloat) {
+            if (!count) return {};
+            load(3, count - 1);
+            if (op == OpFloatToSigned) {
+                emit(0x1e270060u); emit(0x1e380003u); // fmov s0,w3; fcvtzs w3,s0
+            } else {
+                emit(op == OpSignedToFloat ? 0x1e220060u : 0x1e230060u);
+                emit(0x1e260003u); // fmov w3,s0
+            }
+            store(3, count - 1);
         } else if (op == OpNot) {
             if (!count) return {};
             load(3, count - 1); emit(0x2a2303e3u); store(3, count - 1);
@@ -107,6 +223,7 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
             switch (op) {
             case OpAdd: emit(0x0b040063u); break;
             case OpSub: emit(0x4b040063u); break;
+            case OpUMulHi: emit(0x9ba47c63u); emit(0xd360fc63u); break;
             case OpMul: emit(0x1b047c63u); break;
             case OpShl: emit(0x1ac42063u); break;
             case OpShr: emit(0x1ac42463u); break;
@@ -115,6 +232,9 @@ inline std::vector<std::uint32_t> Compile(std::span<const std::uint32_t> program
             case OpXor: emit(0x4a040063u); break;
             case OpUMin: emit(0x6b04007fu); emit(0x1a843063u); break;
             case OpUMax: emit(0x6b04007fu); emit(0x1a848063u); break;
+            // cmp w3,w4; csel w3,w3,w4,lt / gt (signed descriptor bounds).
+            case OpSMin: emit(0x6b04007fu); emit(0x1a84b063u); break;
+            case OpSMax: emit(0x6b04007fu); emit(0x1a84c063u); break;
             default: return {};
             }
             store(3, count - 1);

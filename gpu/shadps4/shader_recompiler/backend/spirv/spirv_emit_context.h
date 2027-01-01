@@ -323,6 +323,7 @@ public:
         bool is_atomic64 = false;
         MipStorageFallbackMode mip_fallback_mode{};
         Id table_index{};
+        Id table_valid{};
     };
 
     enum class PointerType : u32 {

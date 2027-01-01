@@ -990,7 +990,7 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
 bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
     if (auto type = texture_cache.IsMeta(device_addr)) {
         if (*type == TextureCache::MetaType::HTile) {
-            const u32 ZmaskUncompressed = Shader::Tlou2::Enabled() ? Shader::Tlou2::FullDepth : 0xfu;
+            const u32 ZmaskUncompressed = Shader::Tlou2::Enabled() ? texture_cache.ExpandedHtile(device_addr) : 0xfu;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
             return true;
         } else if (const auto word = texture_cache.CmaskWord(device_addr);

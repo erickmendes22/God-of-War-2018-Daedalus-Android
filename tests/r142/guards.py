@@ -6,7 +6,7 @@ v=out/'candidate/gpu/shadps4/video_core'
 a=(v/'amdgpu/liverpool.cpp').read_text()
 d=v/'renderer_vulkan'
 h=(d/'vk_rasterizer.h').read_text()
-release=a[a.index('void WriteComputeLabel('):a.index('void SignalEop(')]
+release=a[a.index('void WriteComputeLabel('):a.index('unsigned FenceBytes(')]
 label=a[a.index('struct ComputeLabel {'):a.index('bool CanQueueLabel(')]
 poll=h[h.index('    bool IndependentPoll142('):h.index('    /// Stage A: guest memory',h.index('    bool IndependentPoll142('))]
 assert 'rasterizer->RunInOrder(&WriteComputeLabel' in a

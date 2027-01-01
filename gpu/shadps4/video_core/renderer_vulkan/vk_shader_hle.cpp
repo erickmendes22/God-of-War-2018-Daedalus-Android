@@ -1,6 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include "shader_recompiler/tlou2_gpu.h"
+#include "video_core/renderer_vulkan/tlou2_transfer.h"
+#ifdef __ANDROID__
+extern "C" int runtime_memory_is_mapped(uintptr_t, uint64_t);
+extern "C" void runtime_memory_snapshot_upload(uintptr_t, void*, uint64_t);
+#endif
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -246,8 +255,81 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
     return true;
 }
 
+static bool ExecuteTitleTransfer(const Shader::Info& info, const AmdGpu::ComputeProgram& cs,
+                                 Rasterizer& r) {
+    using namespace TlouTransfer;
+    using B = AmdGpu::Buffer;
+    using T = Table<B>;
+    static_assert(offsetof(T,dst)==128 && offsetof(T,words)==256 && offsetof(T,count)==288);
+    const auto ud = info.UserData();
+    auto plain = [](const B& b) {
+        return b.Valid() && !b.swizzle_enable && !b.add_tid_enable && b.GetStride()==4 &&
+               b.GetDataFmt()==AmdGpu::DataFormat::Format32;
+    };
+    auto mapped = [&](u64 addr, u64 bytes) { return r.IsMapped(addr,bytes); };
+    auto& cache = r.GetBufferCache();
+    auto& runtime = r.GetRuntime();
+    const auto clear = [&](VAddr address, u32 bytes) {
+        const auto [buf,off] = cache.ObtainBuffer(address,bytes,true,true);
+        runtime.FillBuffer(buf,off,bytes,0);
+    };
+    if (Zero(info.pgm_hash)) {
+        if (ud.size()<13) return false;
+        B dst{};
+        std::memcpy(&dst,ud.data(),sizeof(dst));
+        if (!ud[12] || !dst.num_records) return true;
+        const u64 address=dst.base_address;
+        if (!plain(dst) || !ValidRange(address,4) || !mapped(address,4)) return false;
+        r.DrainDrawPipe();
+        clear(address,4);
+        r.GetTextureCache().InvalidateMemoryFromGPU(address,4);
+        return true;
+    }
+    if (ud.size()<2 || cs.dim_y!=1 || cs.dim_z!=1 || cs.num_thread_x.full!=64) return false;
+    const u64 addr = (u64(ud[1]&0xffffu)<<32) | ud[0];
+    if (!ValidRange(addr,sizeof(T)) || !mapped(addr,sizeof(T))) return false;
+    r.DrainDrawPipe();
+    Rasterizer::SyncSrtRead(&r,addr,sizeof(T));
+    T table{};
+#ifdef __ANDROID__
+    if (!runtime_memory_is_mapped(addr,sizeof(T))) return false;
+    runtime_memory_snapshot_upload(addr,&table,sizeof(T));
+#else
+    std::memcpy(&table,reinterpret_cast<const void*>(addr),sizeof(T));
+#endif
+    std::array<Range,8> ranges{};
+    if (!Plan(table,cs.dim_x,plain,mapped,ranges)) return false;
+    // Validate the entire batch before emitting the first command. Keep writes
+    // on the GPU timeline, including the zero tail of a short source.
+    for (u32 i=0;i<table.count;++i) {
+        const auto& x = ranges[i];
+        if (!x.size) continue;
+        if (x.copied && x.src!=x.dst) {
+            const auto [src,so]=cache.ObtainBuffer(x.src,x.copied,false,true);
+            const auto [dst,off]=cache.ObtainBuffer(x.dst,x.copied,true,true);
+            const vk::BufferCopy copy{so,off,x.copied};
+            runtime.CopyBuffer(src,dst,std::span{&copy,1});
+        }
+        if (x.copied<x.size) clear(x.dst+x.copied,x.size-x.copied);
+        r.GetTextureCache().InvalidateMemoryFromGPU(x.dst,x.size);
+    }
+    static std::atomic_uint reports{};
+    if (reports.fetch_add(1,std::memory_order_relaxed)<12)
+        std::fprintf(stderr,"TLOU2 multi copy entries=%u groups=%u\n",table.count,u32(cs.dim_x));
+    return true;
+}
+
 bool ExecuteShaderHLE(const Shader::Info& info, const AmdGpu::Regs& regs,
                       const AmdGpu::ComputeProgram& cs_program, Rasterizer& rasterizer) {
+    if (Shader::Tlou2::Enabled() &&
+        (TlouTransfer::Multi(info.pgm_hash) || TlouTransfer::Zero(info.pgm_hash))) {
+        if (ExecuteTitleTransfer(info,cs_program,rasterizer)) return true;
+        static std::atomic_uint rejected{};
+        if (rejected.fetch_add(1,std::memory_order_relaxed)<12)
+            std::fprintf(stderr,"TLOU2 copy fallback hash=%016llx ud=%zu groups=%ux%ux%u threads=%u\n",
+                (unsigned long long)info.pgm_hash, info.UserData().size(), u32(cs_program.dim_x),
+                u32(cs_program.dim_y), u32(cs_program.dim_z), u32(cs_program.num_thread_x.full));
+    }
     switch (info.pgm_hash) {
     case COPY_SHADER_HASH:
         return ExecuteCopyShaderHLE(info, cs_program, rasterizer);

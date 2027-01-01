@@ -159,6 +159,7 @@ public:
     std::optional<bool> HasFrames(u32 num_frames);
     bool Start();
     bool Stop();
+    bool JumpToTime(u64 time);
     void Pause();
     void Resume();
     bool GetAudioData(AvPlayerFrameInfo& audio_info);
@@ -213,6 +214,8 @@ private:
     std::atomic_bool m_is_looping = false;
     std::atomic_bool m_is_paused = false;
     std::atomic_bool m_is_eof = false;
+    std::atomic_bool m_seeking{}, m_seek_notice{}, m_seek_paused_frame{};
+    std::atomic<u64> m_video_target{}, m_audio_target{};
 
     std::unique_ptr<IDataStreamer> m_up_data_streamer;
 

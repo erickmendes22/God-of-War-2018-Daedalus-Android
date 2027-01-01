@@ -34,7 +34,14 @@ int runtime_memory_configure_retail(int neo, int extended, uint64_t requested) {
     if (!extended) total_mb -= neo ? 256 : 128;
     selected_direct = (total_mb - 64) * ORBIS_MIB - requested;
     selected_flex = requested;
-    selected_neo = neo;
+    /* TLOU2's verified 720p patch targets base-mode dimensions. Keep the
+     * larger memory budget independent of the graphics mode reported by the
+     * Bionic GPU shim. Native profiles keep the original console selection. */
+    const char *base_video = getenv("TLOU2_BASE_VIDEO");
+    selected_neo = neo && !(base_video && !strcmp(base_video, "1"));
+    if (base_video)
+        fprintf(stderr, "TLOU2 console video_neo=%d memory_neo=%d direct_mib=%llu\n",
+                selected_neo, neo, (unsigned long long)(selected_direct / ORBIS_MIB));
     return 0;
 }
 /* Called once at load, before any guest mapping. The image already has
@@ -1240,7 +1247,17 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
         size_t i=vma_index(at);
         if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
         uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
-        memcpy(backing_base+vmas[i].phys+(at-vmas[i].start),(const unsigned char *)data+(at-address),n);
+        unsigned char *dst=backing_base+vmas[i].phys+(at-vmas[i].start);
+        const unsigned char *src=(const unsigned char *)data+(at-address);
+        // Aligned CP fences publish prior writes to the guest through the
+        // shared backing alias. Do not expose a partially written label.
+        if (size==4 && n==4 && !((uintptr_t)dst&3)) {
+            uint32_t value; memcpy(&value,src,4);
+            __atomic_store_n((uint32_t *)dst,value,__ATOMIC_RELEASE);
+        } else if (size==8 && n==8 && !((uintptr_t)dst&7)) {
+            uint64_t value; memcpy(&value,src,8);
+            __atomic_store_n((uint64_t *)dst,value,__ATOMIC_RELEASE);
+        } else memcpy(dst,src,n);
         at+=n;
     }
     read_unlock();

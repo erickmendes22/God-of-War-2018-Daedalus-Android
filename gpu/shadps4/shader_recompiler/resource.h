@@ -4,6 +4,9 @@
 #pragma once
 
 #include <cstring>
+#include <bit>
+#include <algorithm>
+#include "shader_recompiler/tlou2_gpu.h"
 #include "common/types.h"
 #include "shader_recompiler/ir/type.h"
 #include "video_core/amdgpu/resource.h"
@@ -13,9 +16,9 @@
 namespace Shader {
 
 static constexpr u32 NUM_USER_DATA_REGS = 16;
-static constexpr u32 NUM_IMAGES = 64;
-static constexpr u32 NUM_BUFFERS = 40;
-static constexpr u32 NUM_SAMPLERS = 16;
+static constexpr u32 NUM_IMAGES = 96;
+static constexpr u32 NUM_BUFFERS = 64;
+static constexpr u32 NUM_SAMPLERS = 32;
 static constexpr u32 NUM_FMASKS = 8;
 
 using SharpLocation = u16;
@@ -142,6 +145,7 @@ struct ImageResource {
     u32 post_op_dw1_mask{};
 
     GowImageTable table{};
+    bool is_cube_table{};
 
     AmdGpu::Image GetTableSharp(const auto& info, u32 slot) const noexcept {
         const auto flat = info.FlatUserData();
@@ -149,17 +153,67 @@ struct ImageResource {
         if (slot >= table.count || start + 8 > flat.size()) return AmdGpu::Image::Null(is_depth);
         AmdGpu::Image image{};
         std::memcpy(&image, flat.data() + start, sizeof(image));
+        // Bachata GetTableSharp checks the encoded pitch in eight-texel
+        // groups before admitting a slot. Keep the stricter bind-time checks.
+        if (Tlou2::Enabled() &&
+            (((image.pitch & 0x3ff8u) + 8u <= image.width) ||
+             image.Pitch() < image.width + 1u || image.base_array > image.last_array ||
+             (image.IsTiled() && image.Pitch() % 8u) ||
+             image.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid ||
+             image.GetDataFmt() == AmdGpu::DataFormat::Format32_32_32 ||
+             image.GetNumberFmt() == AmdGpu::NumberFormat::Ubscaled))
+            return AmdGpu::Image::Null(is_depth);
         return FinishSharp(image);
     }
 
     AmdGpu::Image GetSharp(const auto& info) const noexcept {
-        for (u32 n = 0; n < table.count; ++n) {
-            auto candidate = GetTableSharp(info, n);
-            if (candidate) return candidate;
+        if (table.count && Tlou2::Enabled()) {
+            // Unused slots can hold yesterday's 2D placeholder or a stale
+            // volume. The representative determines the SPIR-V image type.
+            AmdGpu::Image first{}, flat{}, volume{};
+            u32 planes = 0, volumes = 0;
+            for (u32 n = 0; n < table.count; ++n) {
+                auto candidate = GetTableSharp(info, n);
+                if (!candidate || candidate.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid ||
+                    candidate.NumLayers() > 2048) continue;
+                const auto type = candidate.GetViewType(is_array);
+                const auto extent = std::max({u32(candidate.width + 1), u32(candidate.height + 1),
+                    type == AmdGpu::ImageType::Color3D ? u32(candidate.depth + 1) : 1u});
+                if (candidate.NumLevels() > u32(std::bit_width(extent))) continue;
+                if (is_cube_table && candidate.IsCube() && candidate.width==candidate.height) return candidate;
+                if (!first) first = candidate;
+                if (type == AmdGpu::ImageType::Color3D) {
+                    if (!volumes++) volume = candidate;
+                } else if (type == (is_array ? AmdGpu::ImageType::Color2DArray : AmdGpu::ImageType::Color2D)
+                           && !AmdGpu::IsInteger(candidate.GetNumberFmt())) {
+                    if (!planes++) flat = candidate;
+                }
+            }
+            if (volumes >= 4 && volumes > planes) return volume;
+            if (planes) return flat;
+            if (first) return first;
+        } else {
+            for (u32 n = 0; n < table.count; ++n) {
+                auto candidate = GetTableSharp(info, n);
+                if (candidate) return candidate;
+            }
         }
         AmdGpu::Image image{};
         if (table.count || !Fetch(info.FlatUserData().data(), &image)) {
             return AmdGpu::Image::Null(is_depth);
+        }
+        // Exclude impossible temporal inputs before selecting a shader variant.
+        // The binder would reject these later, after specialization had already
+        // inferred an image type from unrelated memory.
+        if constexpr (requires { info.pgm_hash; }) {
+            if (info.pgm_hash == Tlou2::ResolveHash && Tlou2::Enabled() &&
+                !is_written && !is_depth && image.Valid() && image &&
+                (image.Pitch() < image.width + 1u || image.base_array > image.last_array ||
+                 (image.IsTiled() && image.Pitch() % 8u) ||
+                 image.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid ||
+                 image.GetDataFmt() == AmdGpu::DataFormat::Format32_32_32 ||
+                 image.GetNumberFmt() == AmdGpu::NumberFormat::Ubscaled))
+                return AmdGpu::Image::Null(false);
         }
         return FinishSharp(image);
     }
@@ -197,11 +251,15 @@ struct ImageResource {
         return true;
     }
 
+    static constexpr u32 MipBindings(u32 base, u32 last) {
+        return last >= base ? last - base + 1 : 1;
+    }
+
     u32 NumBindings(const auto& info) const {
         if (table.count) return table.count;
         const AmdGpu::Image tsharp = GetSharp(info);
         return (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex)
-                   ? (tsharp.last_level - tsharp.base_level + 1)
+                   ? MipBindings(tsharp.base_level, tsharp.last_level)
                    : 1;
     }
 };
@@ -254,7 +312,7 @@ struct PushData {
     static constexpr u32 YScaleIndex = 3;
     static constexpr u32 UdRegsIndex = 4;
     static constexpr u32 BufOffsetIndex = UdRegsIndex + NUM_USER_DATA_REGS / 4;
-    static constexpr u32 MotionParamIndex = BufOffsetIndex + NUM_BUFFERS / 16 + 1;
+    static constexpr u32 MotionParamIndex = BufOffsetIndex + 3;
     static constexpr u32 SceneSizeIndex = MotionParamIndex + 1;
 
     float xoffset;
@@ -262,15 +320,23 @@ struct PushData {
     float xscale;
     float yscale;
     std::array<u32, NUM_USER_DATA_REGS> ud_regs;
-    std::array<u8, NUM_BUFFERS> buf_offsets;
+    std::array<u8, 40> buf_offsets;
     u32 motion_param; ///< gow3: object motion parameter index (0: off)
     u32 scene_size; ///< reduced width | height << 16; zero means native pixel coordinates
 
-    void AddOffset(u32 binding, u32 offset) {
-        ASSERT(offset < 256 && binding < buf_offsets.size());
-        buf_offsets[binding] = offset;
+    // Keep the GOW motion and scene fields at 120 and 124. On mobile, a
+    // storage alignment of at most 16 needs only four bits per byte offset.
+    static constexpr u32 OffsetCapacity(bool packed) { return packed ? NUM_BUFFERS : 40; }
+    static constexpr u32 OffsetBits(bool packed) { return packed ? 4 : 8; }
+    void AddOffset(u32 binding, u32 offset, bool packed) {
+        const u32 bits = OffsetBits(packed);
+        ASSERT(binding < OffsetCapacity(packed) && offset < (1u << bits));
+        const u32 shift = (binding * bits) % 8;
+        auto& byte = buf_offsets[binding * bits / 8];
+        byte = (byte & ~(((1u << bits) - 1) << shift)) | (offset << shift);
     }
 };
+static_assert(offsetof(PushData, motion_param) == 120 && offsetof(PushData, scene_size) == 124);
 static_assert(sizeof(PushData) <= 128,
               "PushData size is greater than minimum size guaranteed by Vulkan spec");
 

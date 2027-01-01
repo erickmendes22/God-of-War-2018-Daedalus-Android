@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include "video_core/renderer_vulkan/gow116_memory.h"
+#include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include <atomic>
 #include "video_core/texture_cache/readback_queue.h"
 #include "video_core/texture_cache/readback_sources.h"
@@ -138,6 +139,7 @@ public:
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
+    void PublishFenceReadbacks();
     bool ResolveReadbacks(VAddr address, u64 size, bool assume_locks = true,
                           ReadbackSource source = ReadbackSource::Unknown);
     void CancelReadbacks(VAddr address, u64 size);
@@ -306,11 +308,101 @@ public:
 
     /// Returns true if a slice of the specified metadata surface has been cleared.
     bool IsMetaCleared(VAddr address, u32 slice) const {
+        if (slice >= 32) return false;
         const auto& it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             return it.value().clear_mask & (1u << slice);
         }
         return false;
+    }
+
+    // Only mark the addressed HTile slice. Overlapping light-list buffers
+    // must not clear an unrelated depth attachment.
+    bool ClearHtileSlice(VAddr address, u64 bytes, u32 tiles_x, u32 tiles_y) {
+        if (!address || !tiles_x || !tiles_y || bytes < u64(tiles_x)*tiles_y*4 ||
+            bytes > address || (bytes & 3)) return false;
+        for (u32 z=0; z<16 && z*bytes<=address; ++z) {
+            const auto base = address - z*bytes;
+            auto it = surface_metas.find(base);
+            if (it == surface_metas.end()) continue;
+            const auto& meta = it.value();
+            if (meta.type == MetaType::HTile && meta.width == tiles_x*8u &&
+                meta.height == tiles_y*8u && z < meta.layers)
+                return TouchMeta(base,z,true);
+        }
+        return false;
+    }
+
+    // A raw copy can precede the first bind of the destination depth target.
+    // Keep the clear mask, never the source image UID.
+    void ForgetCopiedMeta(VAddr address) {
+        if (!copied_metas.empty()) copied_metas.erase(address);
+        if (!released_metas.empty()) released_metas.erase(address);
+        if (!early_fills.empty()) early_fills.erase(address);
+    }
+    bool CopyHtile(VAddr from, VAddr to, u64 bytes) {
+        if (!from || !to || from == to || !bytes) return false;
+        ForgetCopiedMeta(to);
+        auto src = surface_metas.find(from);
+        const auto* source = src == surface_metas.end() ? nullptr : &src->second;
+        if (!source && !released_metas.empty()) {
+            const auto old = released_metas.find(from);
+            if (old != released_metas.end() && Recent(old->second.flip)) source = &old->second;
+        }
+        if (!source || source->type != MetaType::HTile) return false;
+        auto m = *source;
+        m.flip = CurrentFlip();
+        if (bytes < HtileBytes(m) || bytes > MetaLimit(m)) return false;
+        const auto dst = surface_metas.find(to);
+        if (dst != surface_metas.end() && dst->second.type == MetaType::HTile &&
+            SameGeometry(m,dst->second)) dst.value().clear_mask = m.clear_mask;
+        if (copied_metas.size() >= 512) copied_metas.clear();
+        copied_metas.insert_or_assign(to,m);
+        return true;
+    }
+
+    // 0 untracked, 1 complete clear, 2 reuse, 3 partial, 4 awaiting bind, 5 expanded depth.
+    unsigned TrackHtileWrite(VAddr address, u64 bytes, bool depth_fill, bool expanded=false) {
+        ForgetCopiedMeta(address);
+        auto it = surface_metas.find(address);
+        if (it == surface_metas.end()) {
+            // Deferred binding: retain only full, nonzero depth patterns.
+            if (depth_fill && bytes >= 1024) {
+                if (early_fills.size() >= 1024) early_fills.clear();
+                early_fills.insert_or_assign(address, PendingFill{bytes,CurrentFlip(),expanded});
+                return 4;
+            }
+            return 0;
+        }
+        if (it->second.type != MetaType::HTile) return 0;
+        if (!depth_fill || bytes > MetaLimit(it->second)) {
+            surface_metas.erase(it);
+            return 2;
+        }
+        if (bytes < HtileBytes(it->second)) return 3;
+        // Expanded HTile describes existing depth, including shader-written
+        // particle depth. Shared metadata may refer to just one array slice.
+        if (expanded && it->second.layers==1) {
+            it.value().clear_mask = 0;
+            return 5;
+        }
+        it.value().clear_mask = -1;
+        return 1;
+    }
+
+    // Expanded HTILE packs Z differently when the stencil mask is present.
+    u32 ExpandedHtile(VAddr address) const {
+        auto it = surface_metas.find(address);
+        return it != surface_metas.end() && it->second.type == MetaType::HTile &&
+               it->second.htile_stencil ? 0xfffff3ffu : 0xfffc000fu;
+    }
+
+    // Buffer users can recycle a depth metadata allocation for light counts.
+    bool ForgetHtile(VAddr address) {
+        auto it = surface_metas.find(address);
+        if (it == surface_metas.end() || it->second.type != MetaType::HTile) return false;
+        surface_metas.erase(it);
+        return true;
     }
 
     /// Clears all slices of the specified metadata surface.
@@ -325,6 +417,8 @@ public:
 
     /// Updates the state of a slice of the specified metadata surface.
     bool TouchMeta(VAddr address, u32 slice, bool is_clear) {
+        if (slice >= 32) return false;
+        ForgetCopiedMeta(address);
         auto it = surface_metas.find(address);
         if (it != surface_metas.end()) {
             if (is_clear) {
@@ -587,6 +681,11 @@ private:
         u32 layers = 0;
         u64 generation = ~0ULL;
         u64 cached_uid = 0;
+        u32 pitch{}, samples{}, bits{};
+        AmdGpu::TileMode tile{};
+        u8 swizzle{};
+        bool alt{}, pow2{};
+        bool surface_alias = false;
         ImageId image_id{};
         int view_mip = -1;
         int view_slice = -1;
@@ -600,21 +699,71 @@ private:
         s32 clear_mask = -1;
         u32 samples = 1;
         u64 owner_uid = 0;
+        u32 width = 0, height = 0, layers = 0;
+        u32 flip = 0;
+        bool htile_stencil = false;
     };
-    tsl::robin_map<VAddr, MetaDataInfo> surface_metas;
-    void RegisterMeta(VAddr address, MetaDataInfo info) {
+    struct PendingFill { u64 bytes; u32 flip; bool expanded; };
+    static u32 CurrentFlip() { return u32(Vulkan::FrameCapture::FlipCount()); }
+    static bool Recent(u32 flip) { return u32(CurrentFlip()-flip) < 2; }
+    tsl::robin_map<VAddr, PendingFill> early_fills;
+    tsl::robin_map<VAddr, MetaDataInfo> released_metas;
+    static bool SameGeometry(const MetaDataInfo& a, const MetaDataInfo& b) {
+        return a.width==b.width && a.height==b.height && a.layers==b.layers && a.htile_stencil==b.htile_stencil;
+    }
+    static u64 HtileBytes(const MetaDataInfo& m) {
+        return u64((m.width+7)/8)*((m.height+7)/8)*4*m.layers;
+    }
+    static u64 MetaLimit(const MetaDataInfo& m) {
+        return std::max<u64>(65536, u64(m.width)*m.height*m.layers);
+    }
+    tsl::robin_map<VAddr, MetaDataInfo> surface_metas, copied_metas;
+    void RegisterMeta(VAddr address, MetaDataInfo info, bool strict=false) {
+        bool copied = false;
+        if (!released_metas.empty()) released_metas.erase(address);
+        if (!early_fills.empty()) {
+            auto it = early_fills.find(address);
+            if (it != early_fills.end()) {
+                const auto fill = it->second;
+                if (strict && info.type == MetaType::HTile && Recent(fill.flip) &&
+                    fill.bytes >= HtileBytes(info) && fill.bytes <= MetaLimit(info)) {
+                    info.clear_mask = fill.expanded && info.layers==1 ? 0 : -1;
+                    copied = true;
+                }
+                early_fills.erase(it);
+            }
+        }
+        if (!copied_metas.empty()) {
+            auto src = copied_metas.find(address);
+            if (src != copied_metas.end()) {
+                if (info.type == MetaType::HTile && Recent(src->second.flip) && SameGeometry(src->second, info)) {
+                    info.clear_mask = src->second.clear_mask;
+                    copied = true;
+                }
+                copied_metas.erase(src);
+            }
+        }
         auto [it, inserted] = surface_metas.emplace(address, info);
         if (inserted) return;
         auto& current = it.value();
-        if (current.type != info.type || current.samples != info.samples) current = info;
-        else if (current.owner_uid != info.owner_uid) {
+        if (copied || current.type != info.type || current.samples != info.samples ||
+            !SameGeometry(current,info) || (strict && current.owner_uid != info.owner_uid)) {
+            current = info;
+        } else if (current.owner_uid != info.owner_uid) {
             current.owner_uid = info.owner_uid;
             current.clear_mask |= info.clear_mask;
         }
     }
-    void ReleaseMeta(VAddr address, u64 uid) {
+    void ReleaseMeta(VAddr address, u64 uid, bool remember=false) {
         auto it = surface_metas.find(address);
-        if (it != surface_metas.end() && it->second.owner_uid == uid) surface_metas.erase(it);
+        if (it == surface_metas.end() || it->second.owner_uid != uid) return;
+        if (remember && it->second.type == MetaType::HTile) {
+            auto m = it->second;
+            m.flip = CurrentFlip();
+            if (released_metas.size() >= 512) released_metas.clear();
+            released_metas.insert_or_assign(address,m);
+        }
+        surface_metas.erase(it);
     }
 };
 

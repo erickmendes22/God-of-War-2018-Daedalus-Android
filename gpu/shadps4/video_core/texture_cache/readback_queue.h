@@ -67,6 +67,11 @@ public:
             entries.pop_front();
         }
     }
+    std::uint64_t LastValidTick() const {
+        for (auto i = entries.rbegin(); i != entries.rend(); ++i)
+            if (i->valid) return i->tick;
+        return 0;
+    }
     std::uint64_t Bytes() const { return bytes; }
 
 private:

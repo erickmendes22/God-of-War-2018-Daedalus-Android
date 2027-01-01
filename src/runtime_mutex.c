@@ -1,6 +1,7 @@
 /* Linux pthread-backed opaque PS4 mutex handles. No guest threads yet. */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "tlou2_wait.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,14 +161,20 @@ static ABI int32_t cond_wait(GuestCond **cond, GuestMutex **mutex) {
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3) return orbis_error(EINVAL);
     ++waits;
-    return orbis_error(pthread_cond_wait(&(*cond)->native, &(*mutex)->native));
+    tlou_wait_begin("cond", (uintptr_t)*cond, 0);
+    int status=pthread_cond_wait(&(*cond)->native, &(*mutex)->native);
+    tlou_wait_end();
+    return orbis_error(status);
 }
 static int32_t cond_wait_until(GuestCond **cond, GuestMutex **mutex, const struct timespec *end) {
     int32_t e = ensure_cond(cond);
     if (e) return e;
     if (!mutex || (uintptr_t)*mutex < 3 || !end) return orbis_error(EINVAL);
     ++waits;
-    return timed_error(pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end));
+    tlou_wait_begin("cond-timed", (uintptr_t)*cond, 0);
+    int status=pthread_cond_timedwait(&(*cond)->native, &(*mutex)->native, end);
+    tlou_wait_end();
+    return timed_error(status);
 }
 static ABI int32_t cond_timedwait(GuestCond **cond, GuestMutex **mutex, uint32_t usec) {
     struct timespec end;

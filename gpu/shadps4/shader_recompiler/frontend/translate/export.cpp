@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "shader_recompiler/frontend/translate/translate.h"
+#include "shader_recompiler/ir/passes/tlou2_hdr.h"
 #include "shader_recompiler/ir/position.h"
 #include "shader_recompiler/ir/reinterpret.h"
 #include "shader_recompiler/profile.h"
@@ -102,6 +103,18 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
                                    (color_buffer.data_format == AmdGpu::DataFormat::Format8 ||
                                     color_buffer.data_format == AmdGpu::DataFormat::Format8_8 ||
                                     color_buffer.data_format == AmdGpu::DataFormat::Format8_8_8_8);
+
+    if (info.pgm_hash==0xc29dfed3ULL && Tlou2::Enabled() && color_buffer_idx==0 &&
+        color_buffer.data_format==AmdGpu::DataFormat::Format10_11_11 &&
+        color_buffer.num_format==AmdGpu::NumberFormat::Float) {
+        const auto r=color_buffer.swizzle.Map(0), g=color_buffer.swizzle.Map(1),
+                   b=color_buffer.swizzle.Map(2);
+        if (r<4 && g<4 && b<4 && r!=g && b!=g && !components[r].IsEmpty() &&
+            !components[g].IsEmpty() && !components[b].IsEmpty()) {
+            components[g]=Tlou2::RepairGreen(ir,components[r],components[g],components[b]);
+            std::fprintf(stderr,"TLOU2 HDR export c29dfed3 guarded\n");
+        }
+    }
 
     // Swizzle components and export
     for (u32 i = 0; i < 4; ++i) {

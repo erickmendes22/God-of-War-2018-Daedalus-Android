@@ -1,11 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/tlou2_progress.h"
+#include "video_core/amdgpu/tlou2_labels.h"
 #ifdef __ANDROID__
 #include <sched.h>
 #include <cstdio>
 #endif
 #include <chrono>
+#ifdef __ANDROID__
+#include <sys/uio.h>
+#include <unistd.h>
+extern "C" int runtime_memory_is_mapped(uintptr_t, uint64_t);
+#endif
 #include "shader_recompiler/tlou2_gpu.h"
 #include "video_core/gow_graphics_log.h"
 #include <pthread.h>
@@ -48,21 +55,154 @@ static_assert(Liverpool::NumComputeRings <= MAX_NAMES);
 
 static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 
+static bool TryConsumeSemaphore(u64* counter) {
+    u64 value = __atomic_load_n(counter, __ATOMIC_ACQUIRE);
+    return value && __atomic_compare_exchange_n(counter, &value, value - 1, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static void SignalSemaphore(u64* counter, bool write) {
+    if (write)
+        __atomic_store_n(counter, u64{1}, __ATOMIC_RELEASE);
+    else
+        __atomic_fetch_add(counter, u64{1}, __ATOMIC_RELEASE);
+}
+
 // A stalled queue must submit the open tick once and return to ProcessCommands.
+// CPU jobs may publish the next PM4 packets only when they release a label.
+// Keep the current packet immutable across coroutine yields. Invalidate the
+// prefetched tail on every successful memory wait, including immediate hits.
+struct TlouPublishedCommands {
+    std::span<const u32> source;
+    size_t end{};
+    bool active{};
+    void Publish() {
+        active = !source.empty();
+        end = 0;
+    }
+    bool Fetch(std::span<const u32> tail) {
+        if (!active || tail.empty()) return true;
+        if (tail.size() > source.size()) return false;
+        const auto pos = source.size() - tail.size();
+        // Only owned (writable) snapshots are paired with a source.
+        auto* dst = const_cast<u32*>(tail.data());
+        auto copy = [&](size_t n) {
+            auto* src = source.data() + pos;
+            const size_t bytes = n * sizeof(u32);
+            const u32 old = *dst;
+#ifdef __ANDROID__
+            // A stale mapping must not turn into a host access violation.
+            iovec local{dst, bytes}, remote{const_cast<u32*>(src), bytes};
+            auto got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+            if (got < 0 || size_t(got) != bytes) {
+                if (!runtime_memory_is_mapped(reinterpret_cast<uintptr_t>(src), bytes))
+                    return false;
+                std::memcpy(dst, src, bytes);
+            }
+#else
+            std::memcpy(dst, src, bytes);
+#endif
+            end = pos + n;
+            static thread_local unsigned changed{};
+            if (old != *dst && ++changed <= 8)
+                std::fprintf(stderr, "TLOU2 PM4 republished offset=%zu old=%#x new=%#x\n", pos, old, *dst);
+            return true;
+        };
+        if (pos >= end && !copy(std::min<size_t>(128, tail.size()))) return false;
+        const auto* h = reinterpret_cast<const PM4Header*>(dst);
+        if (h->type == 2) return true;
+        if (h->type != 3) return false;
+        const auto words = h->type3.NumWords() + 1u;
+        if (words > tail.size()) return false;
+        if (pos + words <= end) return true;
+        const u32 first = *dst;
+        return copy(words) && first == *dst;
+    }
+};
+
 struct TlouWaitProgress {
+    // Only the command processor writes this sequence. Another queue may
+    // record the producer *after* the first wait has flushed its open tick.
+    static inline thread_local u64 producer_epoch{};
+    u64 observed{};
+    u32 value{};
+    bool readable{};
+    bool video_label{};
+    bool refreshed{};
+    bool pending_label{};
+    bool Ready(const PM4CmdWaitRegMem& packet, std::span<const u32> regs, bool video) {
+        video_label = video;
+        pending_label = false;
+        if (packet.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Register) {
+            readable = packet.Reg() < regs.size();
+            if (readable) value = regs[packet.Reg()];
+        } else {
+            auto* address = packet.Address<u32*>();
+            // A previous frame's matching value is not evidence that an
+            // already-issued fence to this word has finished.
+            pending_label = tlou_labels.Pending(reinterpret_cast<uintptr_t>(address));
+            if (pending_label) {
+                readable = false;
+                return false;
+            }
+#ifdef __ANDROID__
+            // The 40-bit GPU address check alone does not establish a host mapping.
+            // Host video labels can live outside the guest VMA registry.
+            if (!video && !runtime_memory_is_mapped(reinterpret_cast<uintptr_t>(address), sizeof(value))) {
+                iovec local{&value, sizeof(value)}, remote{address, sizeof(value)};
+                readable = process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == sizeof(value);
+            } else
+#endif
+            {
+                value = __atomic_load_n(address, __ATOMIC_ACQUIRE);
+                readable = true;
+            }
+        }
+        return readable && packet.TestValue(value);
+    }
     unsigned polls{};
     std::chrono::steady_clock::time_point start{};
-    bool reported{};
+    unsigned reports{}, refresh_count{};
     void Poll(const char* queue, const PM4CmdWaitRegMem& packet, Vulkan::Rasterizer* r) {
         if (polls++ == 0) {
             start=std::chrono::steady_clock::now();
+            observed = producer_epoch;
             if (r && packet.mem_space.Value()==PM4CmdWaitRegMem::MemSpace::Memory)
                 r->Flush();
-        } else if ((polls & 1023u)==0 && !reported &&
-                   std::chrono::steady_clock::now()-start >= std::chrono::milliseconds(500)) {
-            reported=true;
-            std::fprintf(stderr,"TLOU2 WAIT_REG_MEM queue=%s addr=%#llx ref=%#x mask=%#x polls=%u\n",
-                         queue,(unsigned long long)packet.Address<VAddr>(),packet.ref,packet.mask,polls);
+        } else if ((polls & 8191u) == 0 && r && readable && !video_label && !pending_label &&
+                   (polls == 8192 || observed != producer_epoch || !(polls & 65535u)) &&
+                   packet.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory) {
+            if (observed != producer_epoch) {
+                observed = producer_epoch;
+                r->Flush();
+            }
+            // A WAIT is a consumer too. A mapped CPU word may still be stale
+            // when its producer is a shader rather than a CP fence.
+            const auto addr = packet.Address<VAddr>();
+            auto& cache = r->GetBufferCache();
+            if (r->IsMapped(addr, sizeof(u32)) && cache.IsRegionGpuModified(addr, sizeof(u32)) &&
+                cache.HasGpuLabel(addr)) {
+                r->WaitHostCopies();
+                r->WaitDeferredSignals();
+                cache.ReadMemory(addr, sizeof(u32), false, true);
+                refreshed = true;
+                ++refresh_count;
+            }
+        }
+        if ((polls & 1023u)==0 && reports<4 &&
+            std::chrono::steady_clock::now()-start >= std::chrono::milliseconds(500u << (reports*2))) {
+            ++reports;
+            std::fprintf(stderr,"TLOU2 WAIT_REG_MEM queue=%s addr=%#llx ref=%#x mask=%#x polls=%u memory=%d value=%#x function=%u readable=%d gpu_refresh=%d video=%d reads=%u report=%u\n",
+                         queue,(unsigned long long)packet.Address<VAddr>(),packet.ref,packet.mask,polls,
+                         packet.mem_space.Value()==PM4CmdWaitRegMem::MemSpace::Memory,
+                         value, unsigned(packet.function.Value()), int(readable), int(refreshed), int(video_label),refresh_count,reports);
+            if (packet.mem_space.Value()==PM4CmdWaitRegMem::MemSpace::Memory) {
+                const auto last=tlou_labels.Last(packet.Address<VAddr>());
+                std::fprintf(stderr,"TLOU2 label history queue=%s addr=%#llx pending=%d last=%llu source=%s producer_queue=%u completed=%d last_value=%#llx bytes=%u\n",
+                    queue,(unsigned long long)packet.Address<VAddr>(),int(pending_label),
+                    (unsigned long long)last.token.sequence,last.token.source?last.token.source:"none",
+                    last.token.queue,int(last.completed),(unsigned long long)last.value,last.token.bytes);
+            }
         }
     }
 };
@@ -134,11 +274,12 @@ Liverpool::~Liverpool() {
 }
 
 void Liverpool::ProcessCommands() {
-    if (num_commands && rasterizer) {
-        rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands); // gow3: commands touch the caches
-    }
-    // Process incoming commands with high priority
+    // Check inside the loop. A command arriving between two separate
+    // queue checks must not touch the caches while draws are in flight.
     while (num_commands) {
+        if (rasterizer && !rasterizer->DrawPipeIdle()) {
+            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands);
+        }
         Common::UniqueFunction<void> callback{};
         {
             std::scoped_lock lk{submit_mutex};
@@ -146,6 +287,7 @@ void Liverpool::ProcessCommands() {
             command_queue.pop();
             --num_commands;
         }
+        TlouProgress::stage = "callback";
         callback();
     }
 }
@@ -155,7 +297,19 @@ void Liverpool::Process(std::stop_token stoken) {
 #ifdef __ANDROID__
     const int affinity_profile = Gow3Affinity::SelectedProfile();
     // Profile 0 preserves the R77 policy. Diagnostic profiles use exact worker masks below.
-    if (affinity_profile == 0) {
+    const auto* fast=std::getenv("TLOU2_FAST_COMMAND");
+    if (!affinity_profile && fast && fast[0]=='1' && !fast[1] && Shader::Tlou2::Enabled()) {
+        // NX809J's two performance CPUs. Intersect with Android's current cpuset.
+        cpu_set_t allowed{}, target{};
+        if (!sched_getaffinity(0,sizeof(allowed),&allowed)) {
+            for (int i : {6,7}) if (CPU_ISSET(i,&allowed)) CPU_SET(i,&target);
+            if (CPU_ISSET(6,&target) || CPU_ISSET(7,&target)) {
+                const int rc=sched_setaffinity(0,sizeof(target),&target);
+                std::fprintf(stderr,"TLOU2 command affinity cpu6=%d cpu7=%d applied=%d\n",
+                    int(CPU_ISSET(6,&target)),int(CPU_ISSET(7,&target)),int(rc==0));
+            }
+        }
+    } else if (affinity_profile == 0) {
     // Leave a unique fastest CPU available to the main thread. Preserve the
     // system mask when topology is hidden, uniform, or only one CPU is allowed.
     cpu_set_t allowed;
@@ -203,6 +357,7 @@ void Liverpool::Process(std::stop_token stoken) {
     while (!stoken.stop_requested()) {
         {
             const auto idle_start = std::chrono::steady_clock::now();
+            TlouProgress::stage = "idle";
             std::unique_lock lk{submit_mutex};
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
@@ -222,6 +377,20 @@ void Liverpool::Process(std::stop_token stoken) {
         while (num_submits || num_commands) {
             ProcessCommands();
 
+            // As in TLOU2-ARM-Launcher a1903eef, service frame maintenance
+            // even if asynchronous compute keeps the consumer busy.
+            if (submit_done) {
+                if (const u64 frame = TakeReadyFrame()) {
+                    TlouProgress::stage = "frame";
+                    VideoCore::EndCapture();
+                    if (rasterizer) {
+                        rasterizer->OnSubmit();
+                        rasterizer->Flush();
+                    }
+                    TlouProgress::retired = frame;
+                }
+            }
+
             const int next = ready_queues.Next(curr_qid);
             if (next < 0) continue;
             curr_qid = next;
@@ -236,6 +405,7 @@ void Liverpool::Process(std::stop_token stoken) {
                 std::scoped_lock lock{queue.m_access};
                 task = queue.submits.front();
             }
+            TlouProgress::stage = curr_qid ? "compute" : "gfx";
             task.resume();
 
             if (task.done()) {
@@ -245,11 +415,21 @@ void Liverpool::Process(std::stop_token stoken) {
                 queue.submits.pop();
                 if (queue.submits.empty()) ready_queues.Retire(curr_qid);
 
+                if (curr_qid == GfxQueueId) ++gfx_finished;
                 CompleteSubmit134();
             }
         }
 
+        u64 boundary{};
         if (submit_done) {
+            {
+                std::scoped_lock lk{submit_mutex};
+                // A producer can publish work after the loop's last empty check.
+                if (num_submits || num_commands) continue;
+                boundary = issued_boundary;
+                while (!frame_ends.empty()) frame_ends.pop();
+                submit_done = false;
+            }
             if (Gow3Stats::enabled && ++submits127 == 300) {
                 std::fprintf(stderr, "GOW127 GpuComm batches=300 resumes=%llu first=%llu "
                              "reused=%llu queues=0x%llx\n",
@@ -260,12 +440,12 @@ void Liverpool::Process(std::stop_token stoken) {
                 submits127 = 0;
                 resumes127 = fronts127 = queues127 = 0;
             }
+            TlouProgress::stage = "flush";
             VideoCore::EndCapture();
             if (rasterizer) {
                 rasterizer->OnSubmit();
                 rasterizer->Flush();
             }
-            submit_done = false;
         }
 
         // gow3: the guest takes GPU idle (sceGnmSubmitDone) as its work being done and frees
@@ -276,11 +456,17 @@ void Liverpool::Process(std::stop_token stoken) {
         // The same holds when sceGnmSubmitDone finds the GPU idle and does not block at all:
         // decoded (num_submits 0) is not done until then (work_retired).
         if (rasterizer) {
+            TlouProgress::stage = "signals";
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
             rasterizer->WaitDeferredSignals();
         }
         {
             std::scoped_lock lk{submit_mutex};
+            if (boundary) {
+                completed_boundary = boundary;
+                TlouProgress::retired = boundary;
+                boundary_cv.notify_all();
+            }
             if (num_submits == 0) {
                 work_retired = true;
             }
@@ -324,6 +510,7 @@ bool PipelinedOpcode(PM4ItOpcode opcode) {
     case PM4ItOpcode::DrawIndirectMulti:
     case PM4ItOpcode::DrawIndexIndirect:
     case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndirectCountMulti:
     case PM4ItOpcode::DrawIndexIndirectCountMulti:
     case PM4ItOpcode::DispatchIndirect:
     case PM4ItOpcode::WriteData:     // run in order on the recording thread (RunInOrder)
@@ -339,14 +526,44 @@ bool PipelinedOpcode(PM4ItOpcode opcode) {
 } // namespace
 
 namespace {
-void SignalEop(const PM4CmdEventWriteEop& eop) {
+unsigned FenceBytes(DataSelect select) {
+    switch (select) {
+    case DataSelect::Data32Low: return 4;
+    case DataSelect::Data64:
+    case DataSelect::GpuClock64:
+    case DataSelect::PerfCounter: return 8;
+    default: return 0;
+    }
+}
+
+TlouLabelTracker::Token BeginLabel(Vulkan::Rasterizer& rasterizer,VAddr address,
+                                  unsigned bytes,unsigned queue,const char* source) {
+    if (!address || !bytes) return {};
+    // Download a prior GPU owner of the actual fence word before an
+    // alias-backed CPU store can publish a newer value. Leave unrelated
+    // page/texture contents alone.
+    auto& cache=rasterizer.GetBufferCache();
+    if (rasterizer.IsMapped(address,bytes) && cache.IsRegionGpuModified(address,bytes) &&
+        (cache.HasGpuLabel(address) || (bytes==8 && cache.HasGpuLabel(address+4)))) {
+        rasterizer.WaitHostCopies();
+        cache.ReadMemory(address,bytes,true,true);
+        static unsigned overlaps{};
+        if (++overlaps<=16)
+            std::fprintf(stderr,"TLOU2 label prior owner addr=%#llx bytes=%u source=%s\n",
+                (unsigned long long)address,bytes,source);
+    }
+    return tlou_labels.Issue(address,bytes,queue,source);
+}
+
+void SignalEop(const PM4CmdEventWriteEop& eop,TlouLabelTracker::Token token={}) {
     eop.SignalFence(
-        [](void* address, u64 data, u32 num_bytes) {
+        [token](void* address, u64 data, u32 num_bytes) {
             auto* memory = Core::Memory::Instance();
             Gow3WriteLog::Note(reinterpret_cast<u64>(address), &data, num_bytes, Gow3WriteLog::Fence);
             if (!memory->TryWriteBacking(address, &data, num_bytes)) {
                 memcpy(address, &data, num_bytes);
             }
+            tlou_labels.Complete(token,data);
         },
         [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
 }
@@ -357,7 +574,9 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto eop = *reinterpret_cast<const PM4CmdEventWriteEop*>(data);
     rasterizer.ProcessDownloadImages();
     if (Shader::Tlou2::OrderedFences()) {
-        rasterizer.SignalAfterGpu([eop] { SignalEop(eop); });
+        const auto token=BeginLabel(rasterizer,reinterpret_cast<VAddr>(eop.Address<u32>()),
+                                    FenceBytes(eop.data_sel.Value()),0,"eop");
+        rasterizer.SignalAfterGpu([eop,token] { SignalEop(eop,token); });
         return;
     }
     // Guest memory copies on the copy threads precede the fence the guest sees.
@@ -458,6 +677,15 @@ void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     }
 }
 
+void SignalTaggedFlip(Vulkan::Rasterizer& rasterizer, const u8* data) {
+    Libraries::VideoOut::FlipToken token;
+    std::memcpy(&token, data, sizeof(token));
+    rasterizer.WaitHostCopies();
+    rasterizer.WaitDeferredSignals();
+    Libraries::VideoOut::DispatchTaggedFlip(token);
+    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+}
+
 void SignalFlip(Vulkan::Rasterizer& rasterizer, const u8*) {
     rasterizer.WaitDeferredSignals();
     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
@@ -472,25 +700,30 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.WaitDeferredSignals();
     Gow3WriteLog::Note(write_data->Address<u64>(), write_data->data,
                      (header->type3.count.Value() - 2) * sizeof(u32), Gow3WriteLog::WriteData);
-    std::memcpy(write_data->Address<u64*>(), write_data->data,
-                (header->type3.count.Value() - 2) * sizeof(u32));
+    const auto bytes=(header->type3.count.Value()-2)*sizeof(u32);
+    std::memcpy(write_data->Address<u64*>(),write_data->data,bytes);
+    if (Shader::Tlou2::Enabled() && bytes)
+        tlou_labels.Write(write_data->Address<VAddr>(),bytes,write_data->data[0],0,"write");
 }
 
 void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto& event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
-    const auto signal = [packet=event_eos] {
-        packet.SignalFence([](void* address, u64 value, u32 num_bytes) {
+    const auto signal = [packet=event_eos](TlouLabelTracker::Token token={}) {
+        packet.SignalFence([token](void* address, u64 value, u32 num_bytes) {
             auto* memory = Core::Memory::Instance();
             Gow3WriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, Gow3WriteLog::Fence);
             if (!memory->TryWriteBacking(address, &value, num_bytes)) {
                 memcpy(address, &value, num_bytes);
             }
+            tlou_labels.Complete(token,value);
         });
     };
     if (Shader::Tlou2::OrderedFences() &&
         event_eos.command == PM4CmdEventWriteEos::Command::SignalFence) {
         rasterizer.ProcessDownloadImages();
-        rasterizer.SignalAfterGpu(signal);
+        const auto token=BeginLabel(rasterizer,reinterpret_cast<VAddr>(event_eos.Address()),
+                                    4,0,"eos");
+        rasterizer.SignalAfterGpu([signal,token]{signal(token);});
         return;
     }
     rasterizer.WaitHostCopies();
@@ -591,7 +824,9 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::WaitOnDeCounterDiff: {
             const auto diff = it_body[0];
-            while ((cblock.de_count - cblock.ce_count) >= diff) {
+            // shadPS4 #5406: CE counts the lead over DE, without unsigned wrap.
+            while (cblock.ce_count >= cblock.de_count &&
+                   (cblock.ce_count - cblock.de_count) >= diff) {
                 YIELD_CE();
             }
             break;
@@ -606,6 +841,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
                 YIELD_CE();
                 RESUME_CE(task);
             }
+            task.handle.destroy();
             break;
         }
         default:
@@ -775,6 +1011,7 @@ bool IsDrawOpcode(PM4ItOpcode op) {
     case PM4ItOpcode::DrawIndirectMulti:
     case PM4ItOpcode::DrawIndexIndirect:
     case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndirectCountMulti:
     case PM4ItOpcode::DrawIndexIndirectCountMulti:
         return true;
     default:
@@ -858,7 +1095,7 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 } // namespace
 
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
-                                           u64 seq) {
+                                           u64 seq, std::span<const u32> original) {
     FIBER_ENTER(dcb_task_name);
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
@@ -887,9 +1124,22 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         RESUME_GFX(ce_task);
     }
 
-    const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+    TlouPublishedCommands published{original};
+    std::unique_ptr<u32[]> chain_words;
+    auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     while (!dcb.empty()) {
         ProcessCommands();
+        // Service newly submitted ASC work between complete graphics packets.
+        // A single notification gives every ready queue a turn, including gfx.
+        if (compute_arrived.load(std::memory_order_relaxed) &&
+            compute_arrived.exchange(false, std::memory_order_acquire)) {
+            YIELD_GFX();
+        }
+
+        if (!published.Fetch(dcb)) {
+            std::fprintf(stderr, "TLOU2 PM4 invalid publication remaining=%zu\n", dcb.size());
+            break;
+        }
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
         const u32 type = header->type;
@@ -938,6 +1188,23 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // They may write guest memory: not before fences deferred earlier.
                 rasterizer->WaitDeferredSignals();
             }
+            // A graphics storage write or DMA may produce the awaited word
+            // after a compute queue has already checked it. Track both.
+            switch (opcode) {
+            case PM4ItOpcode::DrawIndex2:
+            case PM4ItOpcode::DrawIndexOffset2:
+            case PM4ItOpcode::DrawIndexAuto:
+            case PM4ItOpcode::DrawIndirect:
+            case PM4ItOpcode::DrawIndirectMulti:
+            case PM4ItOpcode::DrawIndexIndirect:
+            case PM4ItOpcode::DrawIndexIndirectMulti:
+            case PM4ItOpcode::DrawIndirectCountMulti:
+            case PM4ItOpcode::DrawIndexIndirectCountMulti:
+            case PM4ItOpcode::DmaData:
+                ++TlouWaitProgress::producer_epoch;
+                break;
+            default: break;
+            }
             switch (opcode) {
             case PM4ItOpcode::Nop: {
                 const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
@@ -947,6 +1214,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
                 switch (nop->data_block[0]) {
                 case PM4CmdNop::PayloadType::PatchedFlip: {
+                    using Libraries::VideoOut::FlipToken;
+                    if (Shader::Tlou2::Enabled() && count >= 6 && dcb.size() >= 7 &&
+                        nop->data_block[1] == FlipToken::Tag) {
+                        FlipToken token;
+                        std::memcpy(&token, nop->data_block + 1, sizeof(token));
+                        if (rasterizer) {
+                            rasterizer->RunInOrder(&SignalTaggedFlip, &token, sizeof(token),
+                                                   Gow3Toggle::PipelinedMemoryWrites);
+                        } else {
+                            Libraries::VideoOut::DispatchTaggedFlip(token);
+                            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                        }
+                        break;
+                    }
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
                     // gow3: after the writes before it (the buffer label: WriteData, which
@@ -1217,7 +1498,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     });
                 break;
             }
+            case PM4ItOpcode::DrawIndirectCountMulti:
             case PM4ItOpcode::DrawIndexIndirectCountMulti: {
+                const bool indexed = opcode == PM4ItOpcode::DrawIndexIndirectCountMulti;
                 const auto* draw_index_indirect =
                     reinterpret_cast<const PM4CmdDrawIndexIndirectCountMulti*>(header);
                 const auto offset = draw_index_indirect->data_offset;
@@ -1231,7 +1514,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndexIndirectCountMulti", fmt::make_format_args(cmd_address), [&] {
                         rasterizer->DrawIndirect(
-                            true, indirect_args_addr, offset, draw_index_indirect->stride,
+                            indexed, indirect_args_addr, offset, draw_index_indirect->stride,
                             draw_index_indirect->count,
                             draw_index_indirect->count_indirect_enable.Value()
                                 ? draw_index_indirect->count_addr
@@ -1241,6 +1524,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DispatchDirect: {
+                ++TlouWaitProgress::producer_epoch;
                 const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
                 auto& cs_program = GetCsRegs();
                 cs_program.dim_x = dispatch_direct->dim_x;
@@ -1260,6 +1544,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DispatchIndirect: {
+                ++TlouWaitProgress::producer_epoch;
                 const auto* dispatch_indirect =
                     reinterpret_cast<const PM4CmdDispatchIndirect*>(header);
                 auto& cs_program = GetCsRegs();
@@ -1382,14 +1667,28 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::MemSemaphore: {
-                const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
-                if (mem_semaphore->IsSignaling()) {
-                    mem_semaphore->Signal();
+                // Keep the command immutable across yields. The counter itself stays live.
+                if (header->type3.NumWords() != 2) {
+                    std::fprintf(stderr, "TLOU2 malformed semaphore queue=gfx words=%u\n",
+                                 unsigned(header->type3.NumWords() + 1));
+                    break;
+                }
+                const auto sem = *reinterpret_cast<const PM4CmdMemSemaphore*>(header);
+                auto* counter = sem.Address<u64*>();
+                if (sem.IsSignaling()) {
+                    SignalSemaphore(counter, sem.signal_type == PM4CmdMemSemaphore::SignalType::Write);
                 } else {
-                    while (!mem_semaphore->Signaled()) {
+                    unsigned polls = 0;
+                    while (!TryConsumeSemaphore(counter)) {
+                        if (!polls++ && rasterizer) rasterizer->Flush();
+                        if (polls == 4096)
+                            std::fprintf(stderr, "TLOU2 semaphore pending queue=gfx addr=%#llx\n",
+                                         static_cast<unsigned long long>(sem.Address<VAddr>()));
+                        if (num_commands) ProcessCommands();
+                        if ((polls & 63u) == 0 && ready_queues.Only(curr_qid))
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
                         YIELD_GFX();
                     }
-                    mem_semaphore->Decrement();
                 }
                 break;
             }
@@ -1411,14 +1710,28 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (Shader::Tlou2::Enabled()) {
                     // A flip command can arrive after Only(GfxQueueId) was checked.
                     // Return to ProcessCommands while blocked, including for video labels.
-                    const auto* packet = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                    if (count + 1u > dcb.size() || count + 1u < sizeof(PM4CmdWaitRegMem) / sizeof(u32)) {
+                        std::fprintf(stderr, "TLOU2 short gfx WAIT_REG_MEM\n");
+                        break;
+                    }
+                    // Freeze the instruction across yields. Only the polled label is live.
+                    const auto packet = *reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                     if (rasterizer && !rasterizer->DrawPipeIdle())
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                     TlouWaitProgress progress;
-                    while (!packet->Test(regs.reg_array)) {
-                        progress.Poll("gfx", *packet, rasterizer);
+                    const bool video = vo_port && vo_port->IsVoLabel(packet.Address<u64*>());
+                    while (!progress.Ready(packet, regs.reg_array, video)) {
+                        progress.Poll("gfx", packet, rasterizer);
+                        // Six queues may all be waiting on the same CPU producer.
+                        // Once stalled, yield host time even if another queue is ready.
+                        if (!num_commands && progress.polls >= 4096 && !(progress.polls & 63u) &&
+                            (ready_queues.Only(curr_qid) || progress.polls >= 8192)) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        }
                         YIELD_GFX();
                     }
+                    if (!video && packet.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory)
+                        published.Publish();
                     break;
                 }
                 // Generic WAIT_REG_MEM path.
@@ -1460,8 +1773,42 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::IndirectBuffer: {
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-                auto task = ProcessGraphics(
-                    {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
+                const bool complete = count + 1u <= dcb.size() &&
+                    (u64(count) + 1) * sizeof(u32) >= sizeof(PM4CmdIndirectBuffer);
+                const bool chain = complete && Shader::Tlou2::Enabled() && indirect_buffer->chain;
+                if (!complete || (!chain && dcb_depth >= 32)) {
+                    std::fprintf(stderr, "TLOU2 PM4: short or recursive IB depth=%d count=%u\n", dcb_depth, count);
+                    break;
+                }
+                const auto* data = indirect_buffer->Address<const u32>();
+                const size_t words = indirect_buffer->ib_size.Value();
+                if (!words) break;
+                if (!data) {
+                    std::fprintf(stderr, "TLOU2 PM4: null IB words=%zu\n", words);
+                    break;
+                }
+                // Snapshot at execution, after pending writes, not at top-level submit.
+                if (rasterizer && !rasterizer->DrawPipeIdle()) {
+                    rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
+                    rasterizer->WaitDeferredSignals();
+                }
+                std::unique_ptr<u32[]> snapshot(new u32[words]);
+                std::memcpy(snapshot.get(), data, words * sizeof(u32));
+                // Boboetto a1903eef: CHAIN replaces the current segment. Its stale
+                // tail must never execute. Keep CE and the draw submission alive.
+                if (chain) {
+                    static unsigned transitions{};
+                    if (++transitions <= 4)
+                        std::fprintf(stderr, "TLOU2 IB chain gfx #%u words=%zu\n", transitions, words);
+                    published = TlouPublishedCommands{{data, words}};
+                    chain_words = std::move(snapshot);
+                    dcb = {chain_words.get(), words};
+                    base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+                    continue;
+                }
+                auto task = ProcessGraphics({snapshot.get(), words}, {}, NoSeq,
+                    Shader::Tlou2::Enabled() ? std::span<const u32>{data, words} : std::span<const u32>{});
+                task.handle.promise().gfx_words = std::move(snapshot);
                 // Tasks start suspended: the nested body (and its scan) runs on this resume.
                 g_dcb_depth = dcb_depth + 1;
                 RESUME_GFX(task);
@@ -1471,6 +1818,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     YIELD_GFX();
                     RESUME_GFX(task);
                 }
+                task.handle.destroy();
                 break;
             }
             case PM4ItOpcode::IncrementDeCounter: {
@@ -1478,7 +1826,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitOnCeCounter: {
-                while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
+                while (cblock.ce_count <= cblock.de_count && ce_task.handle &&
+                       !ce_task.handle.done()) {
                     RESUME_GFX(ce_task);
                 }
                 break;
@@ -1599,23 +1948,29 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         auto* header = reinterpret_cast<const PM4Header*>(acb.data());
         u32 next_dw_off = header->type3.NumWords() + 1;
 
-        // If we have a buffered packet, use it.
-        if (queue.tmp_dwords > 0) [[unlikely]] {
-            header = reinterpret_cast<const PM4Header*>(queue.tmp_packet.data());
-            next_dw_off = header->type3.NumWords() + 1 - queue.tmp_dwords;
-            std::memcpy(queue.tmp_packet.data() + queue.tmp_dwords, acb.data(),
-                        next_dw_off * sizeof(u32));
-            queue.tmp_dwords = 0;
-        }
-
-        // If the packet is split across ring boundary, buffer until next submission
-        if (next_dw_off > acb.size()) [[unlikely]] {
-            std::memcpy(queue.tmp_packet.data(), acb.data(), acb.size_bytes());
-            queue.tmp_dwords = acb.size();
-            if constexpr (!is_indirect) {
-                *queue.read_addr += acb.size();
-                *queue.read_addr %= queue.ring_size_dw;
+        // Type 2 is a single padding word regardless of its unused count bits.
+        // A ring packet may be split across more than two doorbells. Never
+        // consume a partial direct packet from an indirect command stream.
+        if (header->type == 2) next_dw_off = 1;
+        if constexpr (!is_indirect) {
+            if (queue.tmp_dwords || next_dw_off > acb.size()) [[unlikely]] {
+                if (queue.tmp_dwords)
+                    header = reinterpret_cast<const PM4Header*>(queue.tmp_packet.data());
+                const u32 total = header->type3.NumWords() + 1;
+                if (!queue.tmp_dwords) queue.tmp_packet.resize(total);
+                const u32 take = std::min<u32>(total - queue.tmp_dwords, acb.size());
+                std::memcpy(queue.tmp_packet.data() + queue.tmp_dwords, acb.data(), take * sizeof(u32));
+                queue.tmp_dwords += take;
+                if (queue.tmp_dwords < total) {
+                    *queue.read_addr = (*queue.read_addr + take) % queue.ring_size_dw;
+                    break;
+                }
+                header = reinterpret_cast<const PM4Header*>(queue.tmp_packet.data());
+                queue.tmp_dwords = 0;
+                next_dw_off = take;
             }
+        } else if (next_dw_off > acb.size()) {
+            std::fprintf(stderr, "TLOU2 truncated compute IB words=%u available=%zu\n", next_dw_off, acb.size());
             break;
         }
 
@@ -1632,6 +1987,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
         if (header->type != 3) {
             // No other types of packets were spotted so far
+            std::fprintf(stderr, "TLOU2 invalid compute packet queue=%u indirect=%d raw=%08x remaining=%zu\n",
+                         vqid, int(is_indirect), *reinterpret_cast<const u32*>(header), acb.size());
             UNREACHABLE_MSG("Invalid PM4 type {}", header->type.Value());
         }
 
@@ -1648,17 +2005,39 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::IndirectBuffer: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            auto task = ProcessCompute<true>(
-                {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
+            if (header->type3.NumWords() + 1u < sizeof(PM4CmdIndirectBuffer) / sizeof(u32)) {
+                std::fprintf(stderr, "TLOU2 short compute IB\n");
+                break;
+            }
+            const auto* target = indirect_buffer->Address<const u32>();
+            const size_t words = indirect_buffer->ib_size.Value();
+            if (!target || !words) break;
+            if constexpr (is_indirect) {
+                // The hardware ring still advances by the original packet size.
+                // Preserve guest addresses for self-patching DMA and REWIND.
+                if (Shader::Tlou2::Enabled() && indirect_buffer->chain) {
+                    static unsigned transitions{};
+                    if (++transitions <= 4)
+                        std::fprintf(stderr, "TLOU2 IB chain compute #%u words=%zu\n", transitions, words);
+                    acb = {target, words};
+                    base_addr = reinterpret_cast<VAddr>(acb.data());
+                    acb_size = acb.size_bytes();
+                    indirect_patches.clear();
+                    continue;
+                }
+            }
+            auto task = ProcessCompute<true>({target, words}, vqid);
             RESUME_ASC(task, vqid);
 
             while (!task.handle.done()) {
                 YIELD_ASC(vqid);
                 RESUME_ASC(task, vqid);
             }
+            task.handle.destroy();
             break;
         }
         case PM4ItOpcode::DmaData: {
+            ++TlouWaitProgress::producer_epoch;
             const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
             if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                 break;
@@ -1749,6 +2128,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::DispatchDirect: {
+            ++TlouWaitProgress::producer_epoch;
             const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
@@ -1775,6 +2155,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::DispatchIndirect: {
+            ++TlouWaitProgress::producer_epoch;
             const auto* dispatch_indirect =
                 reinterpret_cast<const PM4CmdDispatchIndirectMec*>(header);
             auto& cs_program = GetCsRegs();
@@ -1805,20 +2186,39 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const u32 data_size = (header->type3.count.Value() - 2) * 4;
             if (!write_data->wr_one_addr.Value()) {
                 std::memcpy(write_data->Address<void*>(), write_data->data, data_size);
+                if (Shader::Tlou2::Enabled() && data_size)
+                    tlou_labels.Write(write_data->Address<VAddr>(),data_size,write_data->data[0],vqid+1,"write");
             } else {
                 UNREACHABLE();
             }
             break;
         }
         case PM4ItOpcode::MemSemaphore: {
-            const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
-            if (mem_semaphore->IsSignaling()) {
-                mem_semaphore->Signal();
+            // Keep the command immutable across yields. The counter itself stays live.
+            if (header->type3.NumWords() != 2) {
+                std::fprintf(stderr, "TLOU2 malformed semaphore queue=compute words=%u\n",
+                             unsigned(header->type3.NumWords() + 1));
+                break;
+            }
+            const auto sem = *reinterpret_cast<const PM4CmdMemSemaphore*>(header);
+            auto* counter = sem.Address<u64*>();
+            if (sem.IsSignaling()) {
+                SignalSemaphore(counter, sem.signal_type == PM4CmdMemSemaphore::SignalType::Write);
             } else {
-                while (!mem_semaphore->Signaled()) {
+                unsigned polls = 0;
+                while (!TryConsumeSemaphore(counter)) {
+                    if (!polls++ && rasterizer) rasterizer->Flush();
+                    if (polls == 4096)
+                        std::fprintf(stderr, "TLOU2 semaphore pending queue=compute addr=%#llx\n",
+                                     static_cast<unsigned long long>(sem.Address<VAddr>()));
+                    if (num_commands) ProcessCommands();
+                    if ((polls & 63u) == 0 && ready_queues.Only(curr_qid))
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
                     YIELD_ASC(vqid);
                 }
-                mem_semaphore->Decrement();
+                static std::atomic<unsigned> consumed{};
+                if (consumed.fetch_add(1, std::memory_order_relaxed) < 8)
+                    std::fprintf(stderr, "TLOU2 semaphore acquired queue=%u polls=%u\n", vqid, polls);
             }
             break;
         }
@@ -1826,12 +2226,24 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (Shader::Tlou2::Enabled()) {
                 // A flip command can arrive after Only(GfxQueueId) was checked.
                 // Return to ProcessCommands while blocked, including for video labels.
-                const auto* packet = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                if (header->type3.NumWords() + 1u < sizeof(PM4CmdWaitRegMem) / sizeof(u32)) {
+                    std::fprintf(stderr, "TLOU2 short compute WAIT_REG_MEM\n");
+                    break;
+                }
+                // Freeze the instruction across yields. Only the polled label is live.
+                const auto packet = *reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 if (rasterizer && !rasterizer->DrawPipeIdle())
                     rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                 TlouWaitProgress progress;
-                while (!packet->Test(regs.reg_array)) {
-                    progress.Poll("compute", *packet, rasterizer);
+                const bool video = vo_port && vo_port->IsVoLabel(packet.Address<u64*>());
+                while (!progress.Ready(packet, regs.reg_array, video)) {
+                    progress.Poll("compute", packet, rasterizer);
+                    // Six queues may all be waiting on the same CPU producer.
+                    // Once stalled, yield host time even if another queue is ready.
+                    if (!num_commands && progress.polls >= 4096 && !(progress.polls & 63u) &&
+                        (ready_queues.Only(curr_qid) || progress.polls >= 8192)) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
                     YIELD_ASC(vqid);
                 }
                 break;
@@ -1852,12 +2264,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 if (Shader::Tlou2::OrderedFences() &&
                     packet.data_sel.Value() != DataSelect::GdsMemStore) {
                     rasterizer->ProcessDownloadImages();
-                    rasterizer->SignalAfterGpu([packet, pipe=queue.pipe_id] {
+                    const auto token=BeginLabel(*rasterizer,packet.Address<VAddr>(),
+                        FenceBytes(packet.data_sel.Value()),vqid+1,"release");
+                    rasterizer->SignalAfterGpu([packet, pipe=queue.pipe_id,token] {
                         packet.SignalFence([pipe] {
                             Platform::IrqC::Instance()->Signal(static_cast<Platform::InterruptId>(pipe));
-                        }, [](VAddr,u16,u16) { UNREACHABLE(); }, [](void* dst,u64 value,u32 bytes) {
+                        }, [](VAddr,u16,u16) { UNREACHABLE(); }, [token](void* dst,u64 value,u32 bytes) {
                             if (!Core::Memory::Instance()->TryWriteBacking(dst,&value,bytes))
                                 std::memcpy(dst,&value,bytes);
+                            tlou_labels.Complete(token,value);
                         });
                     });
                     break;
@@ -1944,10 +2359,18 @@ Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::sp
 }
 
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
+    ++TlouProgress::gfx;
     auto& queue = mapped_queues[GfxQueueId];
 
-    if (EmulatorSettings.IsCopyGpuBuffers()) {
-        std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
+    const auto original = dcb;
+    std::unique_ptr<u32[]> owned;
+    if (EmulatorSettings.IsCopyGpuBuffers() && (!dcb.empty() || !ccb.empty())) {
+        const size_t words = dcb.size() + ccb.size();
+        owned.reset(new u32[words]);
+        if (!dcb.empty()) std::memcpy(owned.get(), dcb.data(), dcb.size_bytes());
+        if (!ccb.empty()) std::memcpy(owned.get() + dcb.size(), ccb.data(), ccb.size_bytes());
+        dcb = std::span<const u32>{owned.get(), dcb.size()};
+        ccb = std::span<const u32>{owned.get() + dcb.size(), ccb.size()};
     }
 
     // The copy for the draw preparation workers is made before taking the queue lock, which
@@ -1962,11 +2385,14 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
             seq = gfx_submit_seq++;
             draw_prep->Enqueue(seq, std::move(prep_submission));
         }
-        auto task = ProcessGraphics(dcb, ccb, seq);
+        auto task = ProcessGraphics(dcb, ccb, seq,
+            owned && Shader::Tlou2::Enabled() ? original : std::span<const u32>{});
+        task.handle.promise().gfx_words = std::move(owned);
         queue.submits.emplace(task.handle);
     }
 
     std::scoped_lock lk{submit_mutex};
+    ++gfx_submitted;
     const bool wake = num_submits.fetch_add(1) == 0;
     ready_queues.Publish(GfxQueueId);
     work_retired = false;
@@ -1974,6 +2400,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
 }
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
+    ++TlouProgress::compute;
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "Invalid virtual ASC queue index");
     auto& queue = mapped_queues[gnm_vqid];
 
@@ -1985,8 +2412,21 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     std::scoped_lock lk{submit_mutex};
     const bool wake = num_submits.fetch_add(1) == 0;
     ready_queues.Publish(gnm_vqid);
+    if (Shader::Tlou2::Enabled()) compute_arrived.store(true, std::memory_order_release);
     work_retired = false;
     if (wake) submit_cv.notify_one();
 }
 
 } // namespace AmdGpu
+
+extern "C" __attribute__((visibility("default"))) unsigned long long tlou2_boot_tick() {
+    // Restrict the driver-stall guard to early boot.
+    return TlouProgress::presented.load() < 120 ? TlouProgress::submitted.load() : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) void tlou2_report_progress() {
+    using namespace TlouProgress;
+    std::fprintf(stderr, "TLOU2 state phase=%s gfx=%llu compute=%llu boundary=%llu vk_enter=%llu vk_return=%llu flips_prepared=%llu presented=%llu\n",
+        stage.load(), gfx.load(), compute.load(), retired.load(), submitted.load(), returned.load(),
+        prepared.load(), presented.load());
+}

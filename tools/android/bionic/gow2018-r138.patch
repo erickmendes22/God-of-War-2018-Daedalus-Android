@@ -98,7 +98,7 @@ index dde7f67..597ee1c 100644
      std::array<Task::Handle, NumTotalQueues> active{};
      u64 resumes127{}, fronts127{}, queues127{};
      u32 submits127{};
-@@ -206,18 +207,55 @@ void Liverpool::Process(std::stop_token stoken) {
+@@ -206,19 +207,56 @@ void Liverpool::Process(std::stop_token stoken) {
              const int next = ready_queues.Next(curr_qid);
              if (next < 0) continue;
              curr_qid = next;
@@ -142,6 +142,7 @@ index dde7f67..597ee1c 100644
              }
 +            poll138.retry = false;
 +            ++resumes127;
+             TlouProgress::stage = curr_qid ? "compute" : "gfx";
              task.resume();
 +            if (poll138.retry && backoff138 && !task.done()) {
 +                const auto ready = ready_queues.Mask();
@@ -170,22 +171,6 @@ index dde7f67..597ee1c 100644
                  submits127 = 0;
                  resumes127 = fronts127 = queues127 = 0;
              }
-@@ -1442,8 +1487,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
-                 if (mem_semaphore->IsSignaling()) {
-                     mem_semaphore->Signal();
-                 } else {
-+                    bool retry138 = false;
-                     while (!mem_semaphore->Signaled()) {
-+                        poll138.retry = retry138;
-+                        auto blocked139 = [mem_semaphore] { return !mem_semaphore->Signaled(); };
-+                        const bool armed139 = retry138 && poll138.direct;
-+                        if (armed139) poll138.Arm(curr_qid, blocked139);
-+                        retry138 = true;
-                         YIELD_GFX();
-+                        if (armed139) break;
-                     }
-                     mem_semaphore->Decrement();
-                 }
 @@ -1458,8 +1510,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                      break;
                  }
@@ -257,22 +242,6 @@ index dde7f67..597ee1c 100644
              }
              break;
          }
-@@ -1944,8 +2025,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
-             if (mem_semaphore->IsSignaling()) {
-                 mem_semaphore->Signal();
-             } else {
-+                bool retry138 = false;
-                 while (!mem_semaphore->Signaled()) {
-+                    poll138.retry = retry138;
-+                    auto blocked139 = [mem_semaphore] { return !mem_semaphore->Signaled(); };
-+                    const bool armed139 = retry138 && poll138.direct;
-+                    if (armed139) poll138.Arm(curr_qid, blocked139);
-+                    retry138 = true;
-                     YIELD_ASC(vqid);
-+                    if (armed139) break;
-                 }
-                 mem_semaphore->Decrement();
-             }
 @@ -1958,7 +2046,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
              // label targeting the same address is waiting on the recorder.
              if (rasterizer && !rasterizer->DrawPipeIdle() &&
@@ -316,9 +285,10 @@ index dde7f67..597ee1c 100644
  }
  
  void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
-@@ -2138,7 +2238,7 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
+@@ -2138,8 +2238,8 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
      const bool wake = num_submits.fetch_add(1) == 0;
      ready_queues.Publish(gnm_vqid);
+     if (Shader::Tlou2::Enabled()) compute_arrived.store(true, std::memory_order_release);
      work_retired = false;
 -    if (wake) submit_cv.notify_one();
 +    if (wake || poll138.sleeping) submit_cv.notify_one();
@@ -337,11 +307,13 @@ index 22457b8..7b97b0a 100644
  
  #include <condition_variable>
  #include <deque>
-@@ -262,6 +263,7 @@ private:
+@@ -262,8 +263,9 @@ private:
      };
      std::array<GpuQueue, NumTotalQueues> mapped_queues{};
      ReadyQueues127 ready_queues;
 +    Poll138 poll138;
+     // ASC producers can publish while a long graphics IB is being decoded.
+     std::atomic<bool> compute_arrived{};
  
      VAddr indirect_args_addr{};
      u32 num_counter_pairs{};
