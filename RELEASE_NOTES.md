@@ -1,19 +1,21 @@
-# God of War (2018) — Daedalus Android v0.1.0
+# God of War (2018) — Daedalus Android v0.2.0
 
 [English](#english) · [Português](#português)
 
 ## English
 
-First experimental Android release of **God of War (2018)** for ARM64 devices, with on-device game preparation, FEX and Vulkan rendering.
+Version **0.2.0** of **God of War (2018)** for Android ARM64 brings smoother ZeroFG frame pacing, more frame rate options and redesigned touch controls.
 
 ### 🎮 Features
 
-- **Graphics** — 360p, 540p, 720p and 1080p, optional Snapdragon GSR2, fullscreen and 30 or 60 FPS caps.
-- **Visual settings** — Model detail, texture filtering, shadows, fog, reflections, ambient occlusion and depth of field.
-- **Vulkan** — System driver, bundled Turnip R73 for compatible Adreno GPUs and custom driver ZIP import on supported devices.
-- **Controls** — Classic and Action touch layouts, with separate L3 and R3 buttons in Classic mode.
-- **Game management** — Local PKG installation, in-place updates, extracted game folders, save import and export.
-- **Tools** — Offline shader preparation, configurable performance HUD and diagnostic log export.
+- **ZeroFG** — Choose ×2, ×3 or ×4 frame generation. Updated timing spaces generated frames more evenly when rendering times fluctuate.
+- **FPS and HUD** — Set the game cap to 30, 40, 45, 60, 90 or 120 FPS before frame generation. A single HUD counter shows the total presented frame rate, including generated frames.
+- **Graphics** — 480p joins 360p, 540p, 720p and 1080p.
+- **Controls** — New installs default to Action. A skull marks R3 for finishers and other contextual actions in this layout. Switch between Action and Classic in the launcher or in-game menu.
+- **Interface** — 16 new Nordic-inspired icons and redesigned launcher shortcuts.
+- **Compatibility** — Added support for an alternate 1.00 executable. The app checks patch compatibility before applying changes.
+
+At 30 rendered FPS, ZeroFG ×2 targets 60 displayed FPS. The game still renders at 30 FPS. Actual output depends on the device and display refresh rate.
 
 ### 📱 Requirements
 
@@ -25,20 +27,22 @@ Game files are not included. Performance varies by device and driver. Shader com
 
 ### Credits & references
 
-[Erick Mendes · Daedalus Emulator](https://github.com/erickmendes22) · [Daedalus GoW III](https://github.com/erickmendes22/gow3_android_daedalus_fork) · [shadPS4](https://github.com/shadps4-emu/shadPS4) · [FEX](https://github.com/FEX-Emu/FEX) · [Mesa](https://gitlab.freedesktop.org/mesa/mesa) · [Full credits and setup guide](https://github.com/erickmendes22/God-of-War-2018-Daedalus-Android/blob/main/README.en.md)
+[Erick Mendes · Daedalus Emulator](https://github.com/erickmendes22) · [Daedalus GoW III](https://github.com/erickmendes22/gow3_android_daedalus_fork) · [shadPS4](https://github.com/shadps4-emu/shadPS4) · [FEX](https://github.com/FEX-Emu/FEX) · [Mesa](https://gitlab.freedesktop.org/mesa/mesa) · [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) ([hy300leosquizz](https://github.com/hy300leosquizz-ctrl)) · [Full credits and setup guide](https://github.com/erickmendes22/God-of-War-2018-Daedalus-Android/blob/main/README.en.md)
 
 ## Português
 
-Primeiro lançamento experimental de **God of War (2018)** para Android ARM64, com preparação do jogo no aparelho, FEX e renderização em Vulkan.
+A versão **0.2.0** de **God of War (2018)** para Android ARM64 traz ajustes na sincronização do ZeroFG, mais opções de FPS e controles por toque renovados.
 
 ### 🎮 Recursos
 
-- **Gráficos** — 360p, 540p, 720p e 1080p, Snapdragon GSR2 opcional, tela cheia e limite de 30 ou 60 FPS.
-- **Qualidade visual** — Detalhe dos modelos, filtragem de texturas, sombras, névoa, reflexos, oclusão de ambiente e profundidade de campo.
-- **Vulkan** — Driver do sistema, Turnip R73 integrado para GPUs Adreno compatíveis e importação de drivers em ZIP nos aparelhos com suporte.
-- **Controles** — Modos Clássico e Ação por toque, com botões L3 e R3 separados no Clássico.
-- **Gerenciamento do jogo** — Instalação local de PKG, atualização na mesma pasta, seleção de jogo já extraído e importação e exportação de saves.
-- **Ferramentas** — Preparação offline de shaders, HUD de desempenho configurável e exportação de logs de diagnóstico.
+- **ZeroFG** — Escolha a geração de quadros em ×2, ×3 ou ×4. A nova sincronização distribui os quadros gerados em intervalos mais regulares quando o tempo de renderização varia.
+- **FPS e HUD** — Limite o jogo a 30, 40, 45, 60, 90 ou 120 FPS antes da geração de quadros. Um único contador no HUD mostra o total de quadros apresentados por segundo, incluindo os gerados.
+- **Gráficos** — A opção de 480p se junta às resoluções de 360p, 540p, 720p e 1080p.
+- **Controles** — Ação passa a ser o padrão em instalações novas. Nesse modo, uma caveira identifica o R3 para finalizações e outras ações contextuais. Alterne entre Ação e Clássico no launcher ou no menu durante o jogo.
+- **Interface** — 16 novos ícones de inspiração nórdica e atalhos redesenhados no launcher.
+- **Compatibilidade** — Suporte a uma variante adicional do executável 1.00. O app confere a compatibilidade dos patches antes de aplicá-los.
+
+Com o jogo renderizando a 30 FPS, o ZeroFG ×2 tem como meta exibir 60 FPS. O jogo continua renderizando a 30 FPS. A taxa de saída depende do aparelho e da frequência da tela.
 
 ### 📱 Requisitos
 
@@ -50,6 +54,6 @@ O APK não inclui arquivos do jogo. O desempenho varia conforme o aparelho e o d
 
 ### Créditos e referências
 
-[Erick Mendes · Daedalus Emulator](https://github.com/erickmendes22) · [Daedalus GoW III](https://github.com/erickmendes22/gow3_android_daedalus_fork) · [shadPS4](https://github.com/shadps4-emu/shadPS4) · [FEX](https://github.com/FEX-Emu/FEX) · [Mesa](https://gitlab.freedesktop.org/mesa/mesa) · [Créditos completos e instalação](https://github.com/erickmendes22/God-of-War-2018-Daedalus-Android/blob/main/README.pt-BR.md)
+[Erick Mendes · Daedalus Emulator](https://github.com/erickmendes22) · [Daedalus GoW III](https://github.com/erickmendes22/gow3_android_daedalus_fork) · [shadPS4](https://github.com/shadps4-emu/shadPS4) · [FEX](https://github.com/FEX-Emu/FEX) · [Mesa](https://gitlab.freedesktop.org/mesa/mesa) · [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) ([hy300leosquizz](https://github.com/hy300leosquizz-ctrl)) · [Créditos completos e instalação](https://github.com/erickmendes22/God-of-War-2018-Daedalus-Android/blob/main/README.pt-BR.md)
 
 [YouTube](https://www.youtube.com/@daedalusemulator) · [♥ Donate / Apoie](https://erickmendes22.github.io/Daedalus-Emulator/)

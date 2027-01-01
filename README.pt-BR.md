@@ -1,6 +1,6 @@
 # God of War (2018) — Daedalus Android
 
-[English](README.en.md) · [Português](README.pt-BR.md) · [Release notes v0.1.0](RELEASE_NOTES.md) · [Releases](https://github.com/erickmendes22/God-of-War-2018-Daedalus-Android/releases) · [YouTube](https://www.youtube.com/@daedalusemulator) · [♥ Donate / Apoie](https://erickmendes22.github.io/Daedalus-Emulator/)
+[English](README.en.md) · [Português](README.pt-BR.md) · [Release notes v0.2.0](RELEASE_NOTES.md) · [Releases](https://github.com/erickmendes22/God-of-War-2018-Daedalus-Android/releases) · [YouTube](https://www.youtube.com/@daedalusemulator) · [♥ Donate / Apoie](https://erickmendes22.github.io/Daedalus-Emulator/)
 
 Port experimental de **God of War (2018)** para Android ARM64, mantido por [Erick Mendes · Daedalus Emulator](https://github.com/erickmendes22). O app prepara sua cópia de PS4 no aparelho, executa o código x86-64 com FEX no Android Bionic e renderiza em Vulkan.
 

@@ -1,6 +1,6 @@
 # God of War (2018) — Daedalus Android
 
-[English](README.en.md) · [Português](README.pt-BR.md) · [Release notes v0.1.0](RELEASE_NOTES.md) · [Releases](https://github.com/erickmendes22/God-of-War-2018-Daedalus-Android/releases) · [YouTube](https://www.youtube.com/@daedalusemulator) · [♥ Donate / Apoie](https://erickmendes22.github.io/Daedalus-Emulator/)
+[English](README.en.md) · [Português](README.pt-BR.md) · [Release notes v0.2.0](RELEASE_NOTES.md) · [Releases](https://github.com/erickmendes22/God-of-War-2018-Daedalus-Android/releases) · [YouTube](https://www.youtube.com/@daedalusemulator) · [♥ Donate / Apoie](https://erickmendes22.github.io/Daedalus-Emulator/)
 
 ## English
 
