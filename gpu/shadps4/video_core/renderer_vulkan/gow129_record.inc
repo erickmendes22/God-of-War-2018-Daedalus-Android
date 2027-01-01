@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Inside GowComposite after the shared pre-TAA decode and input transitions.
+// Inside GowComposite after the post-TAA input transitions.
 auto& g=*gsr129;
 auto& storage=packed112 ? out.storageView129 : output_view;
 if (!storage) {
@@ -50,7 +50,7 @@ auto pass=[&](u32 index,std::array<vk::ImageView,5> images,u32 x,u32 y) {
 };
 Gow2018::invalidateCompute110(scheduler);
 mark109(129,"GSR2 convert");
-pass(0,{*g.view[0],*g.view[1],*gow_rgb_view,
+pass(0,{*g.view[0],*g.view[1],sceneView270,
         CachedView(*d,d->info.pixel_format,vk::ImageAspectFlagBits::eDepth),
         CachedView(*m,m->info.pixel_format,vk::ImageAspectFlagBits::eColor)},w,h);
 const std::array ready{sync(0,true,false),sync(1,true,false)};

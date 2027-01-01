@@ -9,7 +9,8 @@ namespace Gow2018 {
 // Emit the input conversion once per context, specializing edge bounds to
 // the guest viewport. Binding 0 is the non-filtered packed composite.
 // Binding 1 is rgba16f in the guest display's encoded channel order.
-inline std::vector<uint32_t> Decode(unsigned width, unsigned height, bool spatial=false, bool guestOnly=false) {
+inline std::vector<uint32_t> Decode(unsigned width, unsigned height, bool spatial=false, bool guestOnly=false,
+                                    bool displayRGB=false) {
     using W=uint32_t;
     std::vector<W> code{0x07230203,0x00010000,0,0,0};
     auto op=[&](W opcode,std::initializer_list<W> args) {
@@ -75,6 +76,16 @@ inline std::vector<uint32_t> Decode(unsigned width, unsigned height, bool spatia
     }
     W coord=emit(80,12,{x,y}),source=emit(61,14,{4});
     W packed=emit(95,13,{source,coord,2,19});
+    if (displayRGB) {
+        // The display pass has already decoded and sharpened the colour.
+        // Widen UNORM for FSR without a second transfer curve or R/B swap.
+        W dest=emit(61,15,{5});
+        op(99,{dest,coord,packed});
+        if (end) { op(249,{end}); op(248,{end}); }
+        op(253,{}); op(56,{});
+        code[3]=next;
+        return code;
+    }
     auto c=[&](W i){return emit(81,10,{packed,i});};
     auto mul=[&](W a,W b){return emit(133,10,{a,b});};
     auto add=[&](W a,W b){return emit(129,10,{a,b});};

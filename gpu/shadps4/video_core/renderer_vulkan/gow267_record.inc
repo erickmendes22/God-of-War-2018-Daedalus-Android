@@ -33,7 +33,7 @@ if (gsr267) {
     const auto depthView=CachedView(*d,d->info.pixel_format,vk::ImageAspectFlagBits::eDepth);
     const auto velocityView=CachedView(*m,m->info.pixel_format,vk::ImageAspectFlagBits::eColor);
     auto run=[&](u32 index,vk::ImageView dstView,vk::ImageView srcView) {
-        const std::array views{dstView,srcView,*gow_rgb_view,depthView,velocityView};
+        const std::array views{dstView,srcView,sceneView270,depthView,velocityView};
         std::array<vk::DescriptorImageInfo,5> desc{};
         std::array<vk::WriteDescriptorSet,5> writes{};
         for (u32 i=0;i<views.size();++i) {

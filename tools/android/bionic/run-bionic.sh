@@ -470,19 +470,10 @@ if [ "${selection:-720p}" = 720p ] &&
    [ "$(getprop ro.product.brand 2>/dev/null || true)" = samsung ]; then
     export GOW159_MODEL=SM-S938B
 fi
-low=$(setting gow2018_low)
+# R270. Retire the old opt-out even for existing installations.
+low=0
 unset GOW111_NO_TAA
-if [ "$low" = 1 ]; then
-    case "${resolution:-720p}" in
-        720p) export GOW111_NO_TAA=1280x720 ;;
-        540p) export GOW111_NO_TAA=960x540 ;;
-        480p) export GOW111_NO_TAA=854x480 ;;
-        424p) export GOW111_NO_TAA=754x424 ;;
-        360p) export GOW111_NO_TAA=640x360 ;;
-        native) export GOW111_NO_TAA=1920x1080 ;;
-    esac
-fi
-echo "GOW111 TAA patch=$low spatial=${GOW111_NO_TAA:-off}"
+echo "GOW270 TAA=guest sharpness=guest preset=$selection render=$resolution"
 fog=$(setting gow2018_fog_off)
 shadows=$(setting gow2018_shadows)
 reflections=$(setting gow2018_reflections)

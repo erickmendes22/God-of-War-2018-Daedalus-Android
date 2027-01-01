@@ -9,17 +9,17 @@ VK = ROOT / "gpu/shadps4/video_core/renderer_vulkan"
 
 
 class R111(unittest.TestCase):
-    def test_spatial_selection(self):
+    def test_guest_selection(self):
         script = (ROOT / "tools/android/bionic/run-bionic.sh").read_text()
-        block = script[script.index("low=$(setting gow2018_low)"):script.index("fog=$(setting gow2018_fog_off)")]
+        block = script[script.index("# R270."):script.index("fog=$(setting gow2018_fog_off)")]
         for res, size in [('720p','1280x720'),('540p','960x540'),('480p','854x480'),('424p','754x424'),
                           ('360p','640x360'),('native','1920x1080')]:
             for enabled in ['0','1']:
                 output = subprocess.check_output(['sh','-c',
-                    'setting() { echo "$toggle"; }\n' + block + '\necho "${GOW111_NO_TAA:-off}"'],
+                    'setting() { echo "$toggle"; }\n' + block + '\necho "$low-${GOW111_NO_TAA:-off}"'],
                     env=dict(os.environ, toggle=enabled, resolution=res, GOW111_NO_TAA="stale"),
                     text=True)
-                self.assertEqual(output.splitlines()[-1],size if enabled=='1' else 'off')
+                self.assertEqual(output.splitlines()[-1],'0-off')
 
     def test_offline_control(self):
         src = (VK / "vk_presenter.cpp").read_text()

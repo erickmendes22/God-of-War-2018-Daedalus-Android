@@ -5,9 +5,7 @@ import com.gow3.android.ui.NordicOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import com.gow3.android.R
 import com.gow3.android.ui.components.LauncherColors
 
 @Composable
@@ -17,7 +15,6 @@ internal fun GraphicsEffects(ini: Map<String, String>, save: (Map<String, String
     fun tr(br: String, en: String) = if (pt) br else en
     val shadows = ini["gow2018_shadows"] ?: "sun"
     val fogOff = ini["gow2018_fog_off"] != "0"
-    val low = ini["gow2018_low"] == "1"
     val noMirrors = ini["gow2018_no_mirrors"] == "1"
     val reflections = ini["gow2018_reflections"] ?: "auto"
     val ao = ini["gow2018_ao"] != "0"
@@ -81,6 +78,7 @@ internal fun GraphicsEffects(ini: Map<String, String>, save: (Map<String, String
     Toggle(tr("Névoa volumétrica", "Volumetric fog"), !fogOff) {
         save(mapOf("gow2018_fog_off" to if (it) "0" else "1"))
     }
-    Toggle(stringResource(R.string.gow2018_low), low) { save(mapOf("gow2018_low" to if (it) "1" else "0")) }
+    Text(tr("TAA e nitidez do jogo ativos em todas as resoluções",
+        "Game TAA and sharpening enabled at all resolutions"), color = colors.textMuted)
 
 }

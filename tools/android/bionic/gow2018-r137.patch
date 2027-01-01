@@ -1575,7 +1575,7 @@ index 80dda2d..1ddc7f7 100644
      const bool use_fsr4 = UseFsr4() || UseDlss();
 @@ -608,7 +660,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
          }));
-         const auto words = Gow2018::Decode(w,h);
+         const auto words = Gow2018::Decode(w,h,false,false,true);
          const auto module = CompileSPV(words,device);
 -        auto made = device.createComputePipelineUnique({},vk::ComputePipelineCreateInfo{
 +        auto made = device.createComputePipelineUnique(hostCache137,vk::ComputePipelineCreateInfo{

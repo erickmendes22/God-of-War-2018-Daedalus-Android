@@ -224,7 +224,7 @@
 -            if (fused.result==vk::Result::eSuccess) ++built;
 -        }
 +        for (const auto [w,h] : Gow234::sizes) {
-+            const auto words = Gow2018::Decode(w,h);
++            const auto words = Gow2018::Decode(w,h,false,false,true);
 +            const auto module = CompileSPV(words,device);
 +            auto made = device.createComputePipelineUnique(hostCache137,vk::ComputePipelineCreateInfo{
 +                .stage={.stage=vk::ShaderStageFlagBits::eCompute,.module=module,.pName="main"},

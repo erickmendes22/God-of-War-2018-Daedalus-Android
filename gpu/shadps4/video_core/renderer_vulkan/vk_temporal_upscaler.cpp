@@ -617,7 +617,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         gow_decode_layout = Check(device.createPipelineLayoutUnique({
             .setLayoutCount=1,.pSetLayouts=&*gow_decode_set,
         }));
-        const auto words = Gow2018::Decode(w,h);
+        const auto words = Gow2018::Decode(w,h,false,false,true);
         const auto module = CompileSPV(words,device);
         auto made = device.createComputePipelineUnique({},vk::ComputePipelineCreateInfo{
             .stage={.stage=vk::ShaderStageFlagBits::eCompute,.module=module,.pName="main"},
