@@ -1,143 +1,93 @@
 #version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
 layout(local_size_x=8,local_size_y=8) in;
-layout(binding=0,rgba16f) uniform writeonly image2D destination;
-layout(binding=2) uniform sampler2D sourceA;
-layout(binding=3) uniform sampler2D sourceB;
-layout(binding=4) uniform sampler2D latticeMap;
-layout(binding=5) uniform sampler2D sampleMap;
-layout(binding=6) uniform sampler2D originImage;
-layout(push_constant, std430) uniform Params {
-    vec4 sizes; // low width,height, high width,height
-    vec4 transform; // sample origin offset, learning rate, reset
-    vec4 observation; // jitter in output pixels.xy
-    vec4 config; // motion scale.xy, reset kind, prior observation flag
+layout(binding=0,rgba16f) uniform writeonly image2D nextFrame;
+layout(binding=1) uniform sampler2D history;
+layout(binding=2) uniform sampler2D scene;
+layout(binding=3) uniform sampler2D depthBuffer;
+layout(binding=4) uniform sampler2D velocity;
+layout(push_constant,std430) uniform Params {
+    vec4 sizes;
+    vec4 motionJitter;
+    vec4 flags;
 } p;
 
-vec2 ObservationOffset() {
-    return (int(p.config.w)&1)!=0 ? -texelFetch(originImage,ivec2(0),0).zw : vec2(0);
-}
-vec3 DecodeHistory(vec4 h) { return h.rgb + vec3(h.a); }
-vec4 EncodeHistory(vec3 rgb) {
-    rgb=clamp(rgb,0.0,1.0);
-    vec2 lo=unpackHalf2x16(packHalf2x16(rgb.rg));
-    float hi=unpackHalf2x16(packHalf2x16(vec2(rgb.b,0.0))).x;
-    vec3 rounded=vec3(lo,hi);
-    float delta=dot(rgb-rounded,vec3(.25,.5,.25));
-    return vec4(rounded,delta);
-}
-void SplineWeights(float f, out float w[8]) {
-    vec4 t=vec4(1.0,f,f*f,f*f*f);
-    float inv=1.0/dot(vec4(1,-0.015464328429,0.015464328429,-6.9388939039e-17),t);
-    w[0]=dot(vec4(1.6521197911e-18,-0.057713659401,0.099962990372,-0.042249330972),t)*inv;
-    w[1]=dot(vec4(1.1756428867e-18,0.21539030917,-0.37306695895,0.15767664977),t)*inv;
-    w[2]=dot(vec4(-1.38718264e-17,-0.80384757729,1.3923048454,-0.58845726812),t)*inv;
-    w[3]=dot(vec4(1,0.0,-2.1961524227,1.1961524227),t)*inv;
-    w[4]=dot(vec4(-1.6024689053e-17,0.80384757729,1.3923048454,-1.1961524227),t)*inv;
-    w[5]=dot(vec4(4.2938024908e-18,-0.21539030917,-0.37306695895,0.58845726812),t)*inv;
-    w[6]=dot(vec4(5.961407459e-21,0.057713659401,0.099962990372,-0.15767664977),t)*inv;
-    w[7]=dot(vec4(3.0828114867e-19,-0.015464328429,-0.026785002543,0.042249330972),t)*inv;
-}
-vec3 Resample(sampler2D s, vec2 coord) {
-    ivec2 base=ivec2(floor(coord));
-    float wx[8],wy[8];SplineWeights(fract(coord.x),wx);SplineWeights(fract(coord.y),wy);
-    vec3 sum=vec3(0);
-    ivec2 hi=textureSize(s,0)-1;
-    for(int y=0;y<8;y++)for(int x=0;x<8;x++)
-        sum+=wx[x]*wy[y]*texelFetch(s,clamp(base+ivec2(x+-3,y+-3),ivec2(0),hi),0).rgb;
-    return sum;
-}
-float Weight(float d) {
-    float a=abs(d);
-    int i=int(floor(a));
-    if(i>=4)return 0.0;
-    float f=fract(a);
-    vec4 t=vec4(1.0,f,f*f,f*f*f);
-    vec4 c;
-    if(i==0) c=vec4(1,0.0,-2.1961524227,1.1961524227);
-    else if(i==1) c=vec4(-1.38718264e-17,-0.80384757729,1.3923048454,-0.58845726812);
-    else if(i==2) c=vec4(1.1756428867e-18,0.21539030917,-0.37306695895,0.15767664977);
-    else if(i==3) c=vec4(1.6521197911e-18,-0.057713659401,0.099962990372,-0.042249330972);
-    else return 0.0;
-    return dot(c,t)/dot(vec4(1,-0.015464328429,0.015464328429,-6.9388939039e-17),t);
+float peak(vec3 v) { return max(max(v.x,v.y),v.z); }
+float kernel(float distancePx) {
+    // Windowed reconstruction with a small negative outer lobe.
+    float x=abs(distancePx);
+    return (1.0-x)*(1.0-x*0.6666667);
 }
 
-
-
-vec2 MapOffset(vec2 q) {
-    vec2 uv=clamp((q+0.5)/p.sizes.zw,vec2(0),vec2(1));
-    if((int(p.config.w)&2)==0)return textureLod(latticeMap,uv,0).xy;
-    ivec2 size=textureSize(latticeMap,0);vec2 x=uv*vec2(size)-0.5;
-    ivec2 a=ivec2(floor(x)),lo=clamp(a,ivec2(0),size-1),hi=clamp(a+1,ivec2(0),size-1);
-    vec2 f=fract(x);
-    return mix(mix(texelFetch(latticeMap,lo,0).xy,texelFetch(latticeMap,ivec2(hi.x,lo.y),0).xy,f.x),
-               mix(texelFetch(latticeMap,ivec2(lo.x,hi.y),0).xy,texelFetch(latticeMap,hi,0).xy,f.x),f.y);
-}
-vec2 ToLattice(vec2 q) {
-    return q+MapOffset(q)+ObservationOffset();
-}
-vec2 FromLattice(vec2 q) {
-    vec2 screen=q-ObservationOffset();
-    for(int i=0;i<7;i++) screen=q-ObservationOffset()-MapOffset(screen);
-    return screen;
-}
-
-// 16x16 input tile for the 8x8 output workgroup. Only use shared
-// cache when all projected neighborhoods fit; distorted tiles take
-// the original exact direct gather path.
-shared int minX,minY,maxX,maxY;
-shared vec2 mapped[256];
-shared vec4 errors[256];
-void main(){
+void main() {
     ivec2 q=ivec2(gl_GlobalInvocationID.xy);
-    bool inBounds=all(lessThan(q,ivec2(p.sizes.zw)));
-    vec2 scale=p.sizes.zw/p.sizes.xy;
-    ivec2 base=ivec2(0);
-    uint tid=gl_LocalInvocationIndex;
-    if(tid==0u){minX=int(p.sizes.x);minY=int(p.sizes.y);maxX=-1;maxY=-1;}
-    barrier();
-    if(inBounds){
-        vec2 inputCoord=(FromLattice(vec2(q))+p.observation.xy+0.5)/scale-0.5;
-        base=ivec2(floor(inputCoord));
-        ivec2 lo=max(base-4,ivec2(0)),hi=min(base+4,ivec2(p.sizes.xy)-1);
-        if(all(lessThanEqual(lo,hi))){
-            atomicMin(minX,lo.x);atomicMin(minY,lo.y);
-            atomicMax(maxX,hi.x);atomicMax(maxY,hi.y);
+    if(any(greaterThanEqual(q,ivec2(p.sizes.zw)))) return;
+    vec2 uv=(vec2(q)+0.5)/p.sizes.zw;
+    // Undo the viewport offset exactly once. History is on an unjittered grid.
+    vec2 pos=uv*p.sizes.xy+p.motionJitter.zw-0.5;
+    ivec2 center=ivec2(floor(pos+0.5));
+    ivec2 last=ivec2(p.sizes.xy)-1;
+    ivec2 s=clamp(center,ivec2(0),last);
+    vec2 f=pos-vec2(center);
+    vec3 lo=vec3(1),hi=vec3(0),sum=vec3(0);
+    vec3 observed=vec3(0);
+    float total=0.0;
+    for(int y=-1;y<=1;y++) {
+        for(int x=-1;x<=1;x++) {
+            ivec2 tap=clamp(center+ivec2(x,y),ivec2(0),last);
+            vec3 c=texelFetch(scene,tap,0).rgb;
+            if(x==0 && y==0) observed=c;
+            float weight=kernel(float(x)-f.x)*kernel(float(y)-f.y);
+            sum+=weight*c;
+            total+=weight;
+            lo=min(lo,c);
+            hi=max(hi,c);
         }
     }
-    barrier();
-    ivec2 lo=ivec2(minX,minY),size=ivec2(maxX,maxY)-lo+1;
-    bool cached=all(greaterThan(size,ivec2(0)))&&all(lessThanEqual(size,ivec2(16)));
-    if(cached){
-        for(uint i=tid;i<uint(size.x*size.y);i+=64u){
-            ivec2 s=lo+ivec2(int(i)%size.x,int(i)/size.x);
-            vec2 screen=(vec2(s)+0.5)*scale-0.5-p.observation.xy;
-            mapped[i]=screen+texelFetch(sampleMap,s,0).xy+ObservationOffset();
-            errors[i]=texelFetch(sourceB,s,0);
+    vec3 current=clamp(sum/total,lo,hi);
+    float z=texelFetch(depthBuffer,s,0).r;
+    bool validDepth=!isnan(z) && !isinf(z) && z>=0.0 && z<=1.0;
+    float logZ=validDepth?log2(max(z,1e-7)):-32.0;
+    vec2 mv=texelFetch(velocity,s,0).xy*p.motionJitter.xy;
+    vec2 prev=uv+mv;
+    vec3 result=current;
+    if(!any(isnan(mv)) && !any(isinf(mv)) && p.flags.x==0.0 && validDepth && all(greaterThanEqual(prev,vec2(0))) &&
+       all(lessThan(prev,vec2(1)))) {
+        vec4 prior=textureLod(history,prev,0.0);
+        float depthTrust=1.0-smoothstep(0.035,0.16,abs(prior.a-logZ));
+        float speed=length(mv*p.sizes.zw);
+        float moving=smoothstep(0.05,2.0,speed);
+        vec3 span=hi-lo;
+        vec3 margin=0.004+0.035*span;
+        // Undo fractional bilinear blur without sharpening static history.
+        // Two axis pairs, with the same neighborhood limits as the resolve.
+        vec2 phase=fract(mv*p.sizes.zw);
+        vec2 blur=phase*(1.0-phase);
+        vec3 restored=prior.rgb;
+        if (max(blur.x,blur.y)>0.001) {
+            vec2 dx=vec2(1.0/p.sizes.z,0.0),dy=vec2(0.0,1.0/p.sizes.w);
+            vec3 hx=textureLod(history,prev+dx,0.0).rgb+textureLod(history,prev-dx,0.0).rgb;
+            vec3 hy=textureLod(history,prev+dy,0.0).rgb+textureLod(history,prev-dy,0.0).rgb;
+            vec3 correction=0.60*(blur.x*(2.0*prior.rgb-hx)+blur.y*(2.0*prior.rgb-hy));
+            restored+=clamp(correction,-0.15*span,0.15*span);
         }
+        vec3 bounded=clamp(restored,lo-margin,hi+margin);
+        float outside=peak(abs(prior.rgb-clamp(prior.rgb,lo-margin,hi+margin)));
+        float trust=depthTrust*(1.0-smoothstep(0.008,0.075,outside));
+        float mismatch=peak(abs(current-bounded)/(span+0.05));
+        trust*=1.0-moving*smoothstep(0.34,0.78,mismatch);
+        // Prefer samples close to pixel centers. Preserve stable subpixel
+        // detail via a bounded residual at the actual observation position.
+        float quality=exp2(-5.0*dot(f,f));
+        vec2 measured=(vec2(s)+0.5-p.motionJitter.zw)/p.sizes.xy+mv;
+        vec3 residual=observed-textureLod(history,measured,0.0).rgb;
+        vec3 limit=0.12*span+0.003;
+        vec3 refined=bounded+clamp(residual,-limit,limit)*(0.26*quality*(1.0-0.20*moving));
+        // Reject incompatible observations even for a stationary camera.
+        float change=peak(abs(residual)/(span+0.08));
+        trust*=1.0-smoothstep(0.72,1.05,change);
+        float weight=mix(0.967-0.095*quality,0.925-0.12*quality,moving)*trust;
+        result=mix(current,clamp(refined,lo-margin,hi+margin),weight);
     }
-    barrier();
-    if(!inBounds)return;
-    vec3 gradient=vec3(0);
-    for(int y=-4;y<=4;y++)for(int x=-4;x<=4;x++){
-        ivec2 s=base+ivec2(x,y);
-        if(any(lessThan(s,ivec2(0)))||any(greaterThanEqual(s,ivec2(p.sizes.xy))))continue;
-        vec2 coord;
-        vec3 residual;
-        if(cached){
-            ivec2 t=s-lo;int i=t.y*size.x+t.x;
-            coord=mapped[i];residual=errors[i].rgb;
-        }else{
-            vec2 screen=(vec2(s)+0.5)*scale-0.5-p.observation.xy;
-            coord=screen+texelFetch(sampleMap,s,0).xy+ObservationOffset();
-            residual=texelFetch(sourceB,s,0).rgb;
-        }
-        vec2 d=coord-vec2(q);
-        float weight=Weight(d.x)*Weight(d.y);
-        if(abs(weight)<0.00001)continue;
-        gradient+=weight*residual;
-    }
-    vec3 old=DecodeHistory(texelFetch(sourceA,q,0));
-    float quiet=texelFetch(originImage,ivec2(1,0),0).x*float(length(MapOffset(vec2(q))+round(texelFetch(originImage,ivec2(0),0).xy))<0.01);
-    float gain=mix(p.transform.z,p.transform.w,quiet);
-    imageStore(destination,q,EncodeHistory(old+gain*gradient));
+    imageStore(nextFrame,q,vec4(clamp(result,0.0,1.0),logZ));
 }

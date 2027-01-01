@@ -66,6 +66,6 @@ bool TemporalUpscaler::InitGsr129(u32 w,u32 h,u32 ow,u32 oh) {
     gsr129=std::move(state);
     // A failed experimental initialization must leave the original GSR2 usable.
     if (!InitGsr267(w,h,ow,oh))
-        std::fprintf(stderr,"GOW267 unavailable: previous GSR2 retained\n");
+        std::fprintf(stderr,"GOW268 unavailable: previous GSR2 retained\n");
     return true;
 }
