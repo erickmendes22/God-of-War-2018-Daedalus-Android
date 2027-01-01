@@ -62,3 +62,29 @@ done
         source = (pathlib.Path(__file__).resolve().parents[1] / "tools/android/bionic/run-bionic.sh").read_text()
         self.assertNotIn("setting gow2018_depth_fix", source)
         self.assertNotIn("nolrz", source)
+
+    def test_lighting_matrix(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        source = (root / "tools/android/bionic/run-bionic.sh").read_text()
+        def section(start, stop):
+            pos = source.index(start)
+            return source[pos:source.index(stop, pos)]
+        script = "\n".join([
+            "set -eu", "action=$1", "GOW3_CONFIG=$2", "identity=base",
+            section("setting() {", "unset GOW208_ZEROFG"),
+            section('    identity="$identity-gow131', '    if [ -f "${base:-}/scripts/gow_r73.py"'),
+            section("export GOW3_READBACK_LINEAR=", "export GOW2018_CONST1K="),
+            section("export GOW3_DIRECT_MEMORY_ACCESS=", "echo \"GOW259"),
+            'echo "$GOW3_READBACKS $GOW2018_ASYNC_FAULT $GOW3_DIRECT_MEMORY_ACCESS $GOW2018_LIGHT_MASK $GOW2018_HDR_PIPELINE $identity"'
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = pathlib.Path(tmp) / "gow3.ini"
+            for action, p, a, d in itertools.product(("game", "precompile", "vulkan"), (0,1), (0,1), (0,1)):
+                cfg.write_text(f"gow259_precise={p}\ngow259_async={a}\ngow259_dma={d}\n")
+                actual = subprocess.check_output(["sh", "-c", script, "test", action, str(cfg)], text=True)
+                mode = (2 if p else a) if action == "game" else 0
+                dma = d if action != "vulkan" else 0
+                async_fault = a if action == "game" else 0
+                hdr = int(mode == 0)
+                identity = "base-gow131-ubo2" + ("-dma259" if dma else "")
+                self.assertEqual(actual.strip(), f"{mode} {async_fault} {dma} {hdr} {hdr} {identity}")
