@@ -35,7 +35,7 @@ index cbb3bcd..bc33c5b 100644
  // Never accumulate unverified camera history when only object velocities are present.
  const GsrParams129 push{w,h,ow,oh,1.f/w,1.f/h,1.f/ow,1.f/oh,
 @@ -52,8 +69,14 @@ mark109(129,"GSR2 convert");
- pass(0,{*g.view[0],*g.view[1],*gow_rgb_view,
+ pass(0,{*g.view[0],*g.view[1],sceneView270,
          CachedView(*d,d->info.pixel_format,vk::ImageAspectFlagBits::eDepth),
          CachedView(*m,m->info.pixel_format,vk::ImageAspectFlagBits::eColor)},w,h);
 -const std::array ready{sync(0,true,false),sync(1,true,false)};
