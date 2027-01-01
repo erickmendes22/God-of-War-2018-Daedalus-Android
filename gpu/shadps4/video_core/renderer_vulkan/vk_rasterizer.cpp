@@ -2177,6 +2177,16 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             material204 = gbuffer && graphics->SnowTerrain() ? Gow62::Material::Snow
                                                             : Gow62::Material::Surface;
         }
+        if (filter204 && !mask && db_desc.first) {
+            static const auto preset269 = Gow62::MaskPreset269(
+                std::getenv("GOW111_NO_TAA"), std::getenv("GOW2018_FSR") != nullptr);
+            if (preset269 != Gow62::Material::Ordinary) {
+                const auto* fs = graphics->GetStages()[u32(Shader::SwStage::Fragment)];
+                const auto* vs = graphics->GetStages()[u32(Shader::SwStage::Vertex)];
+                if (fs && vs && Gow62::MaskPair269(vs->pgm_hash, fs->pgm_hash))
+                    material204 = preset269;
+            }
+        }
         if (!Gow3Toggle::Disabled(Gow3Toggle::SceneMipBias) &&
             std::popcount(mask & 0xff) >= 5 && (!upscaler->GowFsr() || gbuffer))
             sampler_lod_bias = upscaler->SceneMipBias();

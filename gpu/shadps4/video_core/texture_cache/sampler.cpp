@@ -45,7 +45,8 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
         sampler.xy_min_filter.Value() == AmdGpu::Filter::Bilinear ||
         sampler.xy_min_filter.Value() == AmdGpu::Filter::AnisoLinear,
         sampler.mip_filter.Value() == AmdGpu::MipFilter::Linear, sampler.MinLod(), sampler.MaxLod());
-    const float lod62 = eligible62 && !material ? bias62 : 0.0f;
+    const float lod62 = eligible62 && !material ?
+        (linear204 ? Gow62::MaskBias269(material204, bias62) : bias62) : 0.0f;
     const auto filter = Gow62::filter247(material204, linear204, game_anisotropy,
         anisotropy_enable, sampler.LodBias(), extra_lod_bias, lod62, bias62);
     if (material204 == Gow62::Material::Snow && linear204) {
@@ -61,6 +62,12 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
         if (++logged <= 3)
             std::fprintf(stderr, "GOW246 material linear=1 aniso=%.1f bias=%.2f effective=%.2f\n",
                          max_anisotropy, sampler.LodBias()+extra_lod_bias+lod62, filter.bias);
+    }
+    if (material204 >= Gow62::Material::Mask540) {
+        static thread_local unsigned mask_logs{};
+        if (mask_logs++ < 4)
+            std::fprintf(stderr, "GOW269 mask preset=%u linear=%d single=%d menu=%.3f applied=%.3f effective=%.3f\n",
+                         unsigned(material204), int(linear204), int(single), bias62, lod62, filter.bias);
     }
     if (single) {
         static thread_local unsigned count = 0;
