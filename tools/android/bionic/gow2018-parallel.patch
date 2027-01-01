@@ -578,7 +578,7 @@ diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/
 +// fixed guest addresses. Track only small bound buffers with live GPU data.
 +unsigned BufferCache::LightingGroup(u64 shader) {
 +    switch (shader) {
-+    case 0x1c223321: case 0xfeaeedc6: return 1;
++    case 0x1c223321: case 0x59e1a66a: case 0xfeaeedc6: return 1;
 +    case 0x38c7b95b: case 0xcbfa423f: case 0xc78d8517: case 0xa94de91b: return 2;
 +    case 0x7605787f: case 0xa78f6982: return 4;
 +    case 0xafdbc1fc: case 0x6aa2ce6d: case 0xdea34fc8: case 0x0bbbebd2:
@@ -588,6 +588,9 @@ diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/
 +}
 +
 +void BufferCache::TagLighting(u64 shader, VAddr addr, u64 size) {
++    // R260: the second system permutation also writes a large scratch buffer.
++    // Only the four-word result from writable slot 2 is an HDR candidate.
++    if (shader == 0x59e1a66a && size != 16) return;
 +    const unsigned group = LightingGroup(shader);
 +    if (!(lighting_mask & group) || !size || addr >= (1ULL << ADDRESS_SPACE_BITS) ||
 +        size > (1ULL << ADDRESS_SPACE_BITS) - addr) return;
@@ -600,7 +603,14 @@ diff --git a/gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp b/gpu/shadps4/
 +    gpu_modified_ranges.ForEachInRange(addr, size, [&](VAddr lo, VAddr hi) {
 +        if (hi > lo) tagged |= memory_tracker->TagLighting(lo, hi - lo);
 +    });
-+    if (tagged && early && early->hdr_enabled && shader == 0x1c223321 && size == 16) {
++    if (tagged && early && early->hdr_enabled && size == 16 &&
++        (shader == 0x1c223321 || shader == 0x59e1a66a)) {
++        // Invalidate identity on permutation changes without dropping in-flight tickets.
++        if (hdr_producer != shader) {
++            early->previous_addr = ~VAddr{0};
++            hdr_producer = shader;
++            GowGraphicsLog::TraceRange("hdr_producer", addr, size, shader, 2, 0);
++        }
 +        early->hdr_addr = addr;
 +        early->hdr_tagged = true;
 +    }
@@ -958,7 +968,7 @@ index 28238dc..209eded 100644
 +    // bind 46 MB arenas that must not become readback candidates.
 +    static bool LightingSlot(u64 shader, u32 slot, bool written) {
 +        switch (shader) {
-+        case 0x1c223321: return written && slot == 2;
++        case 0x1c223321: case 0x59e1a66a: return written && slot == 2;
 +        case 0x38c7b95b: return written && (slot == 7 || slot == 8 || slot == 10 || slot == 14);
 +        case 0xcbfa423f: case 0xc78d8517: return written && (slot == 6 || slot == 7);
 +        default: return true; // Preserve existing HDR input tagging.
@@ -993,6 +1003,7 @@ index 28238dc..209eded 100644
      Core::MemoryManager* memory;
      TextureCache& texture_cache;
 +    u32 lighting_mask{};
++    u64 hdr_producer{};
      std::unique_ptr<MemoryTracker> memory_tracker;
 
      StreamBuffer stream_buffer;
