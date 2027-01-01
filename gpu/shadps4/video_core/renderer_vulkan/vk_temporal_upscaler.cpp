@@ -8,14 +8,6 @@
 #include "gow2018_decode.h"
 #include "video_core/host_shaders/sgsr2_convert_comp.h"
 #include "video_core/host_shaders/sgsr2_upscale_comp.h"
-#include "video_core/host_shaders/gsr267_ingest_comp.h"
-#include "video_core/host_shaders/gsr267_compose_comp.h"
-#include "video_core/host_shaders/gsr267_transport_comp.h"
-#include "video_core/host_shaders/gsr267_residual_comp.h"
-#include "video_core/host_shaders/gsr267_update_comp.h"
-#include "video_core/host_shaders/gsr267_present_comp.h"
-#include "video_core/host_shaders/gsr267_observe_comp.h"
-#include "video_core/host_shaders/gsr267_correct_comp.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -42,6 +34,14 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "gow113_fsr.h"
+#include "video_core/host_shaders/gsr267_ingest_comp.h"
+#include "video_core/host_shaders/gsr267_compose_comp.h"
+#include "video_core/host_shaders/gsr267_transport_comp.h"
+#include "video_core/host_shaders/gsr267_residual_comp.h"
+#include "video_core/host_shaders/gsr267_update_comp.h"
+#include "video_core/host_shaders/gsr267_present_comp.h"
+#include "video_core/host_shaders/gsr267_observe_comp.h"
+#include "video_core/host_shaders/gsr267_correct_comp.h"
 
 namespace Vulkan {
 
