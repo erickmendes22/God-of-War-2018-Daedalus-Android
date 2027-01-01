@@ -117,11 +117,16 @@ void TemporalUpscaler::GowComposite(u64 ps, VideoCore::ImageId id) {
     gow_uv = {};
     gow_scene = {}; gow_depth = {}; gow_motion = {};
     const auto flip = gow_order.next;
+    const bool paired271 = gow_order.composite == flip;
     const auto source = gow_order.consume();
     // 1ec2004d has finished TAA + sharpening, and HUD draws follow this call.
     // Retain the validated pre-composite ordering and an independent output.
     const bool sampled = bool(dst.usage_flags & vk::ImageUsageFlagBits::eSampled);
-    if (!gow_history.inputs(c && sampled,d,m,c == &dst,source,flip)) {
+    const bool complete = gow_history.inputs(c && sampled,d,m,c == &dst,source,flip);
+    const bool colorOnly = !complete && Gow2018::colorOnly271(
+        std::getenv("GOW2018_GSR2") != nullptr, sampled && dst.backing && dst.info.num_samples==1,
+        paired271 && c,c == &dst,source == flip,d != nullptr,m != nullptr);
+    if (!complete && !colorOnly) {
         static unsigned misses{};
         if (++misses <= 3 || misses%300 == 0)
             std::fprintf(stderr,"GOW2018 %s fallback color=%d depth=%d velocity=%d ordered=%d\n",
@@ -134,6 +139,8 @@ void TemporalUpscaler::GowComposite(u64 ps, VideoCore::ImageId id) {
         failed = true;
         return;
     }
+    // The legacy implementations require genuine depth and velocity bindings.
+    if (colorOnly && (!gsr129 || !gsr267)) return;
     // Use one display image per guest buffer, so presentation can overlap
     // recording of the next frame. Never overwrite a guest texture.
     std::unique_lock lock{display_mutex};
@@ -186,8 +193,10 @@ void TemporalUpscaler::GowComposite(u64 ps, VideoCore::ImageId id) {
                         vk::AccessFlagBits2::eShaderRead);
     };
     readInput126(&dst);
-    readInput126(d);
-    readInput126(m);
+    if (!colorOnly) {
+        readInput126(d);
+        readInput126(m);
+    }
     runtime.FlushBarriers();
     auto cmd = scheduler.CommandBuffer();
     const auto transition109 = [&](vk::Image image, vk::ImageLayout from, vk::ImageLayout to,
@@ -280,8 +289,10 @@ void TemporalUpscaler::GowComposite(u64 ps, VideoCore::ImageId id) {
     info.color = directInput ? read(&dst,vk::ImageAspectFlagBits::eColor) : Describe(rgb,vk::Format::eR16G16B16A16Sfloat,w,h,
         vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage,
         vk::ImageAspectFlagBits::eColor,FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.depth = read(d,vk::ImageAspectFlagBits::eDepth);
-    info.motionVectors = read(m,vk::ImageAspectFlagBits::eColor);
+    if (!colorOnly) {
+        info.depth = read(d,vk::ImageAspectFlagBits::eDepth);
+        info.motionVectors = read(m,vk::ImageAspectFlagBits::eColor);
+    }
     info.output = Describe(output,packed112 ? out.format : vk::Format::eR16G16B16A16Sfloat,ow,oh,
         vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
         vk::ImageUsageFlagBits::eTransferSrc, vk::ImageAspectFlagBits::eColor,
@@ -379,7 +390,8 @@ void TemporalUpscaler::GowComposite(u64 ps, VideoCore::ImageId id) {
     out.valid = true;
     gow_hud = address;
     gow_used_uv = uv;
-    gow_history.accept(flip,gow_profile);
+    if (colorOnly) gow_history.drop();
+    else gow_history.accept(flip,gow_profile);
     if (!gsr129 && (frame_id <= 2 || frame_id%300 == 0))
         std::fprintf(stderr,"GOW2018 FSR dispatch=%llu reset=%d motion=%s input=%ux%u output=%ux%u\n",
                      (unsigned long long)frame_id,int(info.reset),uv ? "TAA-UV" : "MRT4",w,h,ow,oh);

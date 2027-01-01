@@ -30,13 +30,11 @@ void main() {
     ivec2 s=clamp(center,ivec2(0),last);
     vec2 f=pos-vec2(center);
     vec3 lo=vec3(1),hi=vec3(0),sum=vec3(0);
-    vec3 observed=vec3(0);
     float total=0.0;
     for(int y=-1;y<=1;y++) {
         for(int x=-1;x<=1;x++) {
             ivec2 tap=clamp(center+ivec2(x,y),ivec2(0),last);
             vec3 c=texelFetch(scene,tap,0).rgb;
-            if(x==0 && y==0) observed=c;
             float weight=kernel(float(x)-f.x)*kernel(float(y)-f.y);
             sum+=weight*c;
             total+=weight;
@@ -45,6 +43,11 @@ void main() {
         }
     }
     vec3 current=clamp(sum/total,lo,hi);
+    // No geometry this frame. Reconstruct the post-TAA display only.
+    if (p.flags.y>0.5) {
+        imageStore(nextFrame,q,vec4(current,-32.0));
+        return;
+    }
     float z=texelFetch(depthBuffer,s,0).r;
     bool validDepth=!isnan(z) && !isinf(z) && z>=0.0 && z<=1.0;
     float logZ=validDepth?log2(max(z,1e-7)):-32.0;
@@ -55,39 +58,17 @@ void main() {
        all(lessThan(prev,vec2(1)))) {
         vec4 prior=textureLod(history,prev,0.0);
         float depthTrust=1.0-smoothstep(0.035,0.16,abs(prior.a-logZ));
-        float speed=length(mv*p.sizes.zw);
-        float moving=smoothstep(0.05,2.0,speed);
+        // The guest has already accumulated colour. Stabilize small residuals
+        // only, rejecting newly revealed surfaces and inconsistent reprojections.
+        float moving=smoothstep(0.10,1.75,length(mv*p.sizes.zw));
         vec3 span=hi-lo;
-        vec3 margin=0.004+0.035*span;
-        // Undo fractional bilinear blur without sharpening static history.
-        // Two axis pairs, with the same neighborhood limits as the resolve.
-        vec2 phase=fract(mv*p.sizes.zw);
-        vec2 blur=phase*(1.0-phase);
-        vec3 restored=prior.rgb;
-        if (max(blur.x,blur.y)>0.001) {
-            vec2 dx=vec2(1.0/p.sizes.z,0.0),dy=vec2(0.0,1.0/p.sizes.w);
-            vec3 hx=textureLod(history,prev+dx,0.0).rgb+textureLod(history,prev-dx,0.0).rgb;
-            vec3 hy=textureLod(history,prev+dy,0.0).rgb+textureLod(history,prev-dy,0.0).rgb;
-            vec3 correction=0.60*(blur.x*(2.0*prior.rgb-hx)+blur.y*(2.0*prior.rgb-hy));
-            restored+=clamp(correction,-0.15*span,0.15*span);
-        }
-        vec3 bounded=clamp(restored,lo-margin,hi+margin);
-        float outside=peak(abs(prior.rgb-clamp(prior.rgb,lo-margin,hi+margin)));
-        float trust=depthTrust*(1.0-smoothstep(0.008,0.075,outside));
-        float mismatch=peak(abs(current-bounded)/(span+0.05));
-        trust*=1.0-moving*smoothstep(0.34,0.78,mismatch);
-        // Prefer samples close to pixel centers. Preserve stable subpixel
-        // detail via a bounded residual at the actual observation position.
-        float quality=exp2(-5.0*dot(f,f));
-        vec2 measured=(vec2(s)+0.5-p.motionJitter.zw)/p.sizes.xy+mv;
-        vec3 residual=observed-textureLod(history,measured,0.0).rgb;
-        vec3 limit=0.12*span+0.003;
-        vec3 refined=bounded+clamp(residual,-limit,limit)*(0.26*quality*(1.0-0.20*moving));
-        // Reject incompatible observations even for a stationary camera.
-        float change=peak(abs(residual)/(span+0.08));
-        trust*=1.0-smoothstep(0.72,1.05,change);
-        float weight=mix(0.967-0.095*quality,0.925-0.12*quality,moving)*trust;
-        result=mix(current,clamp(refined,lo-margin,hi+margin),weight);
+        vec3 bounded=clamp(prior.rgb,lo,hi);
+        float outside=peak(abs(prior.rgb-bounded));
+        float mismatch=peak(abs(current-prior.rgb)/(span+0.06));
+        float trust=depthTrust*(1.0-smoothstep(0.006,0.045,outside));
+        trust*=1.0-smoothstep(0.10,0.48,mismatch);
+        float weight=mix(0.68,0.14,moving)*trust;
+        result=current+weight*clamp(bounded-current,vec3(-0.045),vec3(0.045));
     }
     imageStore(nextFrame,q,vec4(clamp(result,0.0,1.0),logZ));
 }

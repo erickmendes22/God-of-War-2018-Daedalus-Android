@@ -3,7 +3,7 @@
 if (gsr267) {
     auto& r=*gsr267;
     using R=Gsr267;
-    const bool cold=!r.started||info.reset||!uv;
+    const bool cold=colorOnly||!r.started||info.reset||!uv;
     if (!r.started) {
         std::vector<vk::ImageMemoryBarrier2> start;
         start.reserve(R::Count+2);
@@ -29,9 +29,10 @@ if (gsr267) {
     const GsrParams267 params{
         {float(w),float(h),float(ow),float(oh)},
         {scale[0]/float(w),scale[1]/float(h),info.jitterOffset.x,info.jitterOffset.y},
-        {cold?1.f:0.f,0.f,0.f,0.f}};
-    const auto depthView=CachedView(*d,d->info.pixel_format,vk::ImageAspectFlagBits::eDepth);
-    const auto velocityView=CachedView(*m,m->info.pixel_format,vk::ImageAspectFlagBits::eColor);
+        {cold?1.f:0.f,colorOnly?1.f:0.f,0.f,0.f}};
+    // Valid descriptors even when the uniform early return skips both fetches.
+    const auto depthView=colorOnly ? sceneView270 : CachedView(*d,d->info.pixel_format,vk::ImageAspectFlagBits::eDepth);
+    const auto velocityView=colorOnly ? sceneView270 : CachedView(*m,m->info.pixel_format,vk::ImageAspectFlagBits::eColor);
     auto run=[&](u32 index,vk::ImageView dstView,vk::ImageView srcView) {
         const std::array views{dstView,srcView,sceneView270,depthView,velocityView};
         std::array<vk::DescriptorImageInfo,5> desc{};
@@ -58,6 +59,12 @@ if (gsr267) {
     run(R::Present,*storage,*r.view[nextHistory]);
     r.history=nextHistory;
     r.started=true;
+    static thread_local unsigned gaps271{};
+    if (colorOnly) ++gaps271;
+    if (frame_id<=2 || frame_id%300==0 || capture112 || (colorOnly && gaps271<=3))
+        std::fprintf(stderr,"GOW271 GSR2 mode=%s gaps=%u depth=%d motion=%d ordered=%d seq=%llu\n",
+            colorOnly ? "color" : cold ? "seed" : "adaptive",gaps271,int(d!=nullptr),
+            int(m!=nullptr),int(source==flip),(unsigned long long)frame_id);
     if (frame_id<=2||frame_id%300==0||capture112)
         std::fprintf(stderr,"GOW129 GSR2 %ux%u -> %ux%u jitter=%.4f,%.4f uv=%d reset=%u direct10=%d r268=1\n",
             w,h,ow,oh,info.jitterOffset.x,info.jitterOffset.y,int(uv),u32(cold),int(packed112));

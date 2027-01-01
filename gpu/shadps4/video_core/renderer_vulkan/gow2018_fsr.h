@@ -57,6 +57,13 @@ inline void invalidateCompute110(Scheduler& recorder) {
     }
 }
 
+// Only the final, sampleable game display can substitute for missing geometry.
+// Never reuse another frame's motion or depth. Keep FSR's input contract.
+constexpr bool colorOnly271(bool gsr, bool finalColor, bool paired, bool alias,
+                            bool ordered, bool depth, bool velocity) {
+    return gsr && finalColor && paired && !alias && (!ordered || !depth || !velocity);
+}
+
 struct History {
     unsigned phase{};
     bool ready{};
