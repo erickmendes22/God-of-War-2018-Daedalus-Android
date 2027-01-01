@@ -8,6 +8,11 @@ Version **0.2.0** of **God of War (2018)** for Android ARM64 brings smoother Zer
 
 ### 🎮 Features
 
+- **Pipelines** — Optimized pipeline compilation and fixed pipeline cache restoration.
+- **Stability** — Fixed crashes.
+- **Memory** — Optimized memory usage on devices with 12 GB of RAM.
+- **Performance** — Improved performance and reduced stuttering.
+
 - **ZeroFG** — Choose ×2, ×3 or ×4 frame generation. Updated timing spaces generated frames more evenly when rendering times fluctuate.
 - **FPS and HUD** — Set the game cap to 30, 40, 45, 60, 90 or 120 FPS before frame generation. A single HUD counter shows the total presented frame rate, including generated frames.
 - **Graphics** — 480p joins 360p, 540p, 720p and 1080p.
@@ -34,6 +39,11 @@ Game files are not included. Performance varies by device and driver. Shader com
 A versão **0.2.0** de **God of War (2018)** para Android ARM64 traz ajustes na sincronização do ZeroFG, mais opções de FPS e controles por toque renovados.
 
 ### 🎮 Recursos
+
+- **Pipelines** — Otimização da compilação de pipelines e correção da restauração do cache.
+- **Estabilidade** — Correções de falhas que causavam o fechamento inesperado do jogo.
+- **Memória** — Otimização do uso de memória em aparelhos com 12 GB de RAM.
+- **Desempenho** — Melhor desempenho e menos travadas.
 
 - **ZeroFG** — Escolha a geração de quadros em ×2, ×3 ou ×4. A nova sincronização distribui os quadros gerados em intervalos mais regulares quando o tempo de renderização varia.
 - **FPS e HUD** — Limite o jogo a 30, 40, 45, 60, 90 ou 120 FPS antes da geração de quadros. Um único contador no HUD mostra o total de quadros apresentados por segundo, incluindo os gerados.
