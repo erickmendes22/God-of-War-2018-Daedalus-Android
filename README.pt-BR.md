@@ -4,7 +4,7 @@
 
 Port experimental de **God of War (2018)** para Android ARM64, mantido por [Erick Mendes · Daedalus Emulator](https://github.com/erickmendes22). O app prepara sua cópia de PS4 no aparelho, executa o código x86-64 com FEX no Android Bionic e renderiza em Vulkan.
 
-## Requisitos e compatibilidade · v0.1.0
+## Requisitos e compatibilidade · v0.2.0
 
 **Android 11+ · ARM64 · Vulkan**
 
@@ -21,10 +21,13 @@ Use sua cópia de PS4 com a atualização **1.35** para `CUSA07408`, `CUSA07410`
 
 ## Recursos
 
-- **Gráficos** — 360p, 540p, 720p e 1080p, Snapdragon GSR2 opcional, tela cheia e limite de 30 ou 60 FPS.
+- **Gráficos** — 360p, 480p, 540p, 720p e 1080p, Snapdragon GSR2 opcional e tela cheia.
+- **FPS do jogo e da tela** — Escolha o limite de 30, 40, 45, 60, 90 ou 120 FPS. O ZeroFG (×2, ×3 ou ×4) intercala quadros gerados entre os renderizados. O HUD mostra um único contador com o total de quadros apresentados. Por exemplo, com 30 FPS e ×2, a meta é exibir 60 FPS enquanto o jogo continua renderizando a 30.
+- **Sincronização** — O ZeroFG suaviza os intervalos entre quadros para reduzir irregularidades no movimento quando o tempo de renderização varia. A taxa de saída depende do desempenho do aparelho e da frequência da tela.
+- **Controles** — Ação é o padrão em instalações novas. A caveira identifica o R3 para finalizações e outras ações contextuais. Para voltar ao Clássico, use os ajustes do launcher ou o menu durante o jogo.
+- **Interface e compatibilidade** — 16 novos ícones de inspiração nórdica, atalhos redesenhados e suporte a mais um executável da versão 1.00. O app verifica a compatibilidade dos patches antes de aplicá-los.
 - **Qualidade visual** — Detalhe dos modelos, filtragem de texturas, sombras, névoa, reflexos, oclusão de ambiente e profundidade de campo.
 - **Vulkan** — Driver do sistema, Turnip R73 integrado para GPUs Adreno compatíveis e importação de drivers em ZIP nos aparelhos com suporte.
-- **Controles** — Modos Clássico e Ação por toque, com botões L3 e R3 separados no Clássico.
 - **Gerenciamento do jogo** — Instalação local de PKG, atualização na mesma pasta, seleção de jogo já extraído e importação e exportação de saves.
 - **Ferramentas** — Preparação offline de shaders, HUD de desempenho configurável e exportação de logs de diagnóstico.
 
@@ -32,7 +35,7 @@ Use sua cópia de PS4 com a atualização **1.35** para `CUSA07408`, `CUSA07410`
 
 | Saída | Modos disponíveis |
 | --- | --- |
-| 360p / 540p | Sem GSR2 |
+| 360p / 480p / 540p | Sem GSR2 |
 | 720p | Desativado, Ultra qualidade, Desempenho |
 | 1080p | Desativado, Qualidade, Desempenho |
 
@@ -48,6 +51,7 @@ O [fluxo do launcher](.github/workflows/launcher.yml) reutiliza o runtime assina
 
 ## Créditos
 
+- [ZeroFG](https://github.com/ZeroFGLabs/ZeroFG) — Geração de quadros em Vulkan criada e mantida por [hy300leosquizz](https://github.com/hy300leosquizz-ctrl), com contribuições da equipe ZeroFG. A integração no Daedalus foi adaptada dos ports de Elden Ring e The Last of Us.
 - [Daedalus · GOW 2018](https://github.com/erickmendes22/gow3_android_daedalus_fork/tree/a787280a99171f16abb3cbfae5948749dcc64c6b) · [FEX-Emu](https://github.com/FEX-Emu/FEX) · [Mesa / Turnip](https://gitlab.freedesktop.org/mesa/mesa) · [Qualcomm GSR2](android-launcher/app/src/main/assets/licenses/Snapdragon-GSR2.txt).
 - [illusion & TL431](https://github.com/illusionyy/PS-Game-Patch/blob/main/patches/xml/GodOfWar-Orbis.xml) — FPS, TAA, resolução.
 - [vjt](https://github.com/vjt/shadPS4) — CUSA07410. [Bachata S4](https://github.com/JICA98/Bachata-S4) — GodOfWar2018.xml, CUSA07408.
