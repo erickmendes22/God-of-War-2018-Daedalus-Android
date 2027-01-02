@@ -2,6 +2,13 @@
 # Check both directions of the actual Bionic patch stack before fetching the NDK dependencies.
 set -euo pipefail
 root=$(realpath "$1")
+# The TLOU2 runtime no longer loads the GOW2018 parallel variant.
+if [[ ${TLOU2_LEGACY_PARALLEL:-0} != 1 ]]; then
+    grep -q 'GOW3_DRAW_PIPE=0 GOW3_VK_RECORD_THREAD=1' "$root/tools/android/bionic/run-bionic.sh"
+    grep -q 'cp "$out/lib/libgow3gpu.so" "$out/parallel/libgow3gpu.so"' "$root/tools/android/bionic/build_gpu.sh"
+    echo "TLOU2 base renderer policy and compatibility slot verified"
+    exit 0
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"

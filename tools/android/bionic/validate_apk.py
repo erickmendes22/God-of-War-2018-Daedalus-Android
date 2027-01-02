@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import io
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -46,7 +47,12 @@ def validate_payload(payload, expected_hash):
         if (identity.get('schema'),identity.get('runtime_backend'),identity.get('application_id')) != (
                 1,'bionic','com.daedalus.tlou2'):
             raise ValueError('Wrong Bionic runtime identity')
-        spec = json.loads((Path(__file__).with_name("driver.json")).read_text())
+        spec = json.load(archive.extractfile("gow3port/arm64/drivers/gen8/PINNED-DRIVER.json"))
+        expected = os.environ.get("GOW3_BIONIC_DRIVER_MANIFEST")
+        if expected and spec != json.loads(Path(expected).read_text()):
+            raise ValueError("Driver differs from build-time pin")
+        if spec != identity["driver"] or spec.get("id") != "turnip-tlou2-r63":
+            raise ValueError("Wrong TLOU2 driver identity")
         if identity["driver"]["library_sha256"] != spec["library_sha256"] or "adreno7xx_driver" in identity:
             raise ValueError("Unexpected driver manifest")
         target = "gow3port/arm64/drivers/gen8/" + spec["library"]

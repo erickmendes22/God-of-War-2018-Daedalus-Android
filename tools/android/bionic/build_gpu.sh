@@ -50,6 +50,16 @@ mkdir -p "$out/lib"
 cp "$build/libgow3gpu.so" "$out/lib/"
 
 fi
+# TLOU2 always selects the base renderer. The legacy compatibility slot is
+# required by the installer, but must not contain an outdated GOW2018 patch
+# stack (it no longer applies to the graphics/SRT work).
+if [[ ${TLOU2_LEGACY_PARALLEL:-0} != 1 ]]; then
+    test -s "$out/lib/libgow3gpu.so"
+    mkdir -p "$out/parallel"
+    cp "$out/lib/libgow3gpu.so" "$out/parallel/libgow3gpu.so"
+    cmp "$out/lib/libgow3gpu.so" "$out/parallel/libgow3gpu.so"
+    exit 0
+fi
 # Keep the serial library intact. Recompile only affected objects for the
 # optional parallel renderer and restore the checkout even on build failure.
 (

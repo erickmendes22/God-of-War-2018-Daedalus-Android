@@ -158,3 +158,23 @@ Other APK source refs retrieved for comparison: mojo/26.1
 do not have the modern descriptor-proof helper, so the new logic is not
 treated as a simple patch applicable to those older revisions. The
 manifest remains unchanged.
+
+## R63
+The selective physical-read path is gated on Vulkan BDA, Int64, writable
+shader stages, sparse residency/aliasing and descriptor support. Addresses
+are checked before table indexing, offsets are extended before multiplying,
+and the page table is addressed physically instead of binding a 512 MiB
+storage descriptor. Mapping revocations, alias migration and GPU barriers
+are tracked; this is independent of SYSMEM. A new guest page can still
+return zero on the first access until fault processing makes it resident.
+The IR3 UBO merge now intersects speculation proofs and revisits a swapped
+neighbor, and range widening rejects overflow. The production helpers
+passed 100,000 valid synthetic ranges; both 16/64 KiB production dynamic
+SPIR-V helper variants passed Vulkan 1.2 spirv-val. These tests do not
+establish that the original 82 game shaders or visual artifacts are fixed.
+
+Rebuild using NDK r29, Meson, Mako, Ninja, bison, flex, m4 and glslangValidator:
+`GOW3_NDK=/path/to/ndk bash tools/android/bionic/turnip-tlou2/build-r63.sh`.
+The output includes a validated Android ARM64 library and per-build hash
+manifest. The default TLOU2 runtime only loads the base renderer; the
+parallel slot required by older launchers contains the same current binary.

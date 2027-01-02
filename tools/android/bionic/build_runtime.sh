@@ -38,6 +38,11 @@ done
     tools/android/bionic/present/gow3present.c -lnativewindow -landroid -llog -ldl -o "$out/lib/libgow3present.so"
 bash tools/android/bionic/build_prepare.sh android
 python3 tools/android/bionic/verify_bionic.py --ndk "$ndk" --api "$api" --root "$out"
+if [[ -z ${GOW3_BIONIC_DRIVER_ZIP:-} ]]; then
+    bash tools/android/bionic/turnip-tlou2/build-r63.sh "$out/turnip-r63"
+    GOW3_BIONIC_DRIVER_ZIP="$out/turnip-r63/output/Turnip-TLOU2-R63.zip"
+    GOW3_BIONIC_DRIVER_MANIFEST="$out/turnip-r63/output/driver.json"
+fi
 args=()
 if [[ -n ${GOW3_BIONIC_DRIVER_ZIP:-} ]]; then args=(--archive "$GOW3_BIONIC_DRIVER_ZIP"); fi
 manifest_args=()

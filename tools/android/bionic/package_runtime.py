@@ -73,9 +73,9 @@ def main():
         jni.mkdir(parents=True,exist_ok=True)
         shutil.copy2(runtime/'lib/libgow3present.so',jni/'libgow3present.so')
         manifest={'schema':1,'runtime_backend':'bionic','application_id':'com.daedalus.tlou2',
-                  'java_package':'ro.cobrabm.fexdroid','runtime_name':'daedalus-tlou2-r5',
+                  'java_package':'ro.cobrabm.fexdroid','runtime_name':'daedalus-tlou2-r63',
                   'version':'0.1.0','min_api':30,
-                  'driver':json.loads((ROOT/'tools/android/bionic/driver.json').read_text())}
+                  'driver':json.loads((runtime/'drivers/gen8/PINNED-DRIVER.json').read_text())}
         (stage/'runtime-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
         archive=output/'runtime.tar.gz'
         with tarfile.open(archive,'w:gz',compresslevel=6) as tar:

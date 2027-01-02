@@ -54,13 +54,17 @@ if [ "$turnip" = system ]; then
     key=$(printf "%s" "$identity" | sha256sum)
 else
     key=$(sha256sum "$GOW3_VULKAN_DRIVER")
-    if [ "$turnip" = gen8 ] && [ "${key%% *}" != "8253395062fa4af49591a5deaa4a89359ec68cb614dfcc901c7e25136773004f" ]; then
-        echo 'TLOU2: bundled driver failed verification' >&2
-        exit 2
+    if [ "$turnip" = gen8 ]; then
+        manifest="$runtime/drivers/$turnip/PINNED-DRIVER.json"
+        expected=$(sed -n 's/^[[:space:]]*"library_sha256":[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "$manifest")
+        if [ "${#expected}" -ne 64 ] || [ "${key%% *}" != "$expected" ]; then
+            echo 'TLOU2: bundled driver failed verification' >&2
+            exit 2
+        fi
     fi
 fi
 out="$base/out-tlou2"
-cache="$out/r56/$turnip-${key%% *}"
+cache="$out/r63/$turnip-${key%% *}"
 export GOW3_GPU_USER_DIR="$cache/runtime" MESA_SHADER_CACHE_DIR="$cache/mesa"
 mkdir -p "$GOW3_GPU_USER_DIR" "$MESA_SHADER_CACHE_DIR"
 export GOW3_ANDROID_INPUT=1 GOW3_PAD_FILE="$base/android-pad.state" GOW3_PAD_QUIET=1
@@ -125,7 +129,7 @@ if [ "$mode" = 720p ]; then
 else
     export GOW3_SCREEN_W=1920 GOW3_SCREEN_H=1080 GOW3_OUTPUT_RES=1920x1080
 fi
-echo "TLOU2 R56 profile=$title_profile mode=$mode fps=30 driver=$turnip memory=$DAEDALUS_RETAIL_MEMORY tables=1 lights=1 readbacks=$GOW3_READBACKS fences=$TLOU2_GPU_FENCES srt=range turnipSrt=source56 renderer=base drawPipe=$GOW3_DRAW_PIPE vkRecorder=$GOW3_VK_RECORD_THREAD"
+echo "TLOU2 R63 profile=$title_profile mode=$mode fps=30 driver=$turnip memory=$DAEDALUS_RETAIL_MEMORY tables=1 lights=1 readbacks=$GOW3_READBACKS fences=$TLOU2_GPU_FENCES srt=range turnipSrt=source63 renderer=base drawPipe=$GOW3_DRAW_PIPE vkRecorder=$GOW3_VK_RECORD_THREAD"
 cd "$base"
 # Only retry an incompatible virtual address layout before starting guest code.
 attempt=1
