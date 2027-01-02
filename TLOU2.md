@@ -246,3 +246,21 @@ rather than reading unrelated SGPR0, and is not a correctness solution
 for a valid unmapped address. Global DMA and SYSMEM settings are unchanged.
 The Linux direct-memory fault/arena mechanism cannot simply be enabled as
 a substitute for the still-missing address mapping path. No APK generated.
+
+## R59 ADDR64 carry source checkpoint (not an APK)
+
+Recognize the actual V_ADD_I32 / V_ADDC_U32 producer: the two low-word
+addends, the low result's unsigned carry comparison, and the high-word
+addition of exactly that 0/1 carry. If the other base is proven zero,
+the bounded aligned displacement can be represented by an ordinary
+read-only SSBO without losing the high-word carry across 4 GiB.
+Unrelated or missing carry, unbounded/unaligned offsets and nonzero
+unaccounted base are not accepted. Shader metadata version 59.
+
+The R58 published planner rejects both equivalent correct carry shapes,
+whereas R59 accepts them. An independent address model checks 1,024 lane
+values for each shape, including carry across the 32-bit boundary; five
+unsafe forms remain rejected. Prior R56/R57/R58 fixtures and original
+GPU profile, fog, HDR, HTile, layered-light and ARM64 syntax checks pass.
+Arbitrary absolute addresses without a bounded inferred base remain
+unresolved. No additional DMA/SYSMEM settings or APK.

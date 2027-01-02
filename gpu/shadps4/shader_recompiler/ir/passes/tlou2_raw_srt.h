@@ -186,6 +186,46 @@ inline bool DwordAligned(IR::Value v,unsigned depth=0) {
     }
 }
 
+struct Addr64Carry {
+    RawSrtWord lo,hi;
+    IR::Value displacement;
+};
+// VGPR address construction from V_ADD_I32 / V_ADDC_U32. The unsigned
+// comparison must be of the exact low result against an actual addend.
+// Only that carry proves the two 32-bit operations are one 64-bit sum.
+inline std::optional<Addr64Carry> SplitAddr64Carry(IR::Value low,IR::Value high,
+                                                   const Info& info) {
+    using namespace IR;
+    const auto* l=low.TryInst();const auto* h=high.TryInst();
+    if (!l || !h || l->GetOpcode()!=Opcode::IAdd32 || h->GetOpcode()!=Opcode::IAdd32)
+        return {};
+    for (unsigned side=0;side<2;++side) {
+        const auto* select=h->Arg(side).TryInst();
+        if (!select || select->GetOpcode()!=Opcode::SelectU32 ||
+            !select->Arg(1).IsImmediate() || select->Arg(1).U32()!=1 ||
+            !select->Arg(2).IsImmediate() || select->Arg(2).U32()!=0) continue;
+        const auto* cmp=select->Arg(0).TryInst();
+        if (!cmp || cmp->GetOpcode()!=Opcode::ULessThan32 || cmp->Arg(0)!=low ||
+            (cmp->Arg(1)!=l->Arg(0) && cmp->Arg(1)!=l->Arg(1))) continue;
+        auto high_base=h->Arg(1-side);
+        if (const auto* add=high_base.TryInst();add && add->GetOpcode()==Opcode::IAdd32) {
+            for (unsigned j=0;j<2;++j)
+                if (add->Arg(j).IsImmediate() && add->Arg(j).U32()==0) {
+                    high_base=add->Arg(1-j);break;
+                }
+        }
+        const auto hi=ResolveRawSrtWord(high_base,info);
+        if (!hi) continue;
+        for (unsigned j=0;j<2;++j) {
+            const auto lo=ResolveRawSrtWord(l->Arg(j),info);
+            const auto disp=l->Arg(1-j);
+            if (lo && DwordAligned(disp) && BoundScalarTable(disp,64u<<20))
+                return Addr64Carry{*lo,*hi,disp};
+        }
+    }
+    return {};
+}
+
 struct Addr64Plan {
     RawSrtPlan resources;
     IR::Value displacement;
@@ -216,22 +256,26 @@ inline std::optional<Addr64Plan> PlanAddr64Read(const IR::Inst& read,const Info&
     for (unsigned i=0;i<2;++i) {
         // Either the V# or the VGPR pair is the invariant base. The other
         // must be a provably zero-high, dword-aligned finite displacement.
-        const auto lo=ResolveRawSrtWord(pair[i]->Arg(0),info);
+        auto lo=ResolveRawSrtWord(pair[i]->Arg(0),info);
         auto high=pair[i]->Arg(1);
         bool masked_high=false;
         if (const auto* mask=high.TryInst();mask && mask->GetOpcode()==Opcode::BitwiseAnd32 &&
             mask->Arg(1).IsImmediate() && mask->Arg(1).U32()==0xffff) {
             high=mask->Arg(0);masked_high=true;
         }
-        const auto hi=ResolveRawSrtWord(high,info);
-        if (!lo || !hi) continue;
-        const auto disp=pair[1-i]->Arg(0);
+        auto hi=ResolveRawSrtWord(high,info);
+        auto disp=pair[1-i]->Arg(0);
         auto disp_hi=pair[1-i]->Arg(1);
         if (const auto* mask=disp_hi.TryInst();mask && mask->GetOpcode()==Opcode::BitwiseAnd32 &&
             mask->Arg(0).IsImmediate() && mask->Arg(1).IsImmediate())
             disp_hi=Value{mask->Arg(0).U32()&mask->Arg(1).U32()};
-        if (!disp_hi.IsImmediate() || disp_hi.U32()!=0 ||
-            !DwordAligned(disp) || !DwordAligned(scalar)) continue;
+        if (!disp_hi.IsImmediate() || disp_hi.U32()!=0) continue;
+        if ((!lo || !hi) && !masked_high && disp.IsImmediate() && disp.U32()==0) {
+            if (const auto carry=SplitAddr64Carry(pair[i]->Arg(0),high,info)) {
+                lo=carry->lo;hi=carry->hi;disp=carry->displacement;
+            }
+        }
+        if (!lo || !hi || !DwordAligned(disp) || !DwordAligned(scalar)) continue;
         const auto a=BoundScalarTable(disp,max_bytes);
         const auto b=BoundScalarTable(scalar,max_bytes);
         if (!a || !b) continue;

@@ -75,3 +75,11 @@ if raw.returncode==0:
     print('namespace RawR57 { using namespace Shader; using Shader::Tlou2::Enabled; using Shader::Tlou2::BoundScalarTable;')
     print(raw.stdout.split('namespace Shader::Tlou2 {',1)[1].rsplit('} // namespace Shader::Tlou2',1)[0])
     print('}')
+
+raw = subprocess.run(['git','show','6d8ac3370dc1a66105875f4eca17a2b9d3070d56:gpu/shadps4/shader_recompiler/ir/passes/tlou2_raw_srt.h'],
+                     capture_output=True,text=True)
+if raw.returncode==0:
+    print('#define TLOU2_BASELINE_R58 1')
+    print('namespace RawR58 { using namespace Shader; using Shader::Tlou2::Enabled; using Shader::Tlou2::BoundScalarTable;')
+    print(raw.stdout.split('namespace Shader::Tlou2 {',1)[1].rsplit('} // namespace Shader::Tlou2',1)[0])
+    print('}')

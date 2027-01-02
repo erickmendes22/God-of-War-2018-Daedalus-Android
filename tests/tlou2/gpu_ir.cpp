@@ -975,6 +975,64 @@ int main(int argc, char**) {
 #ifdef TLOU2_BASELINE_R57
     if(active) std::puts("R57 vs R58: 2 bounded ADDR64 address forms lower, 6 unsafe forms rejected");
 #endif
+    // Reconstructing a pointer made by V_ADD_I32/V_ADDC_U32 must keep the
+    // carry across the 4-GiB boundary, not treat the low word as an offset.
+    for (unsigned mode=0;mode<7;++mode) {
+        Common::ObjectPool<Inst> pool(128);
+        Info info{};Block block(pool);Program program(info);
+        program.blocks={&block};program.post_order_blocks={&block};
+        std::array<u32,16> ud{0xfffffff0u,0x12u,0};
+        info.user_data=ud;info.flattened_ud_buf.assign(ud.begin(),ud.end());
+        IREmitter ir(block);
+        auto lo=ir.GetUserData(ScalarReg::S0),hi=ir.GetUserData(ScalarReg::S1);
+        auto lane=ir.GetUserData(ScalarReg::S2);
+        U32 disp{ir.ShiftLeftLogical(ir.BitwiseAnd(lane,ir.Imm32(63)),ir.Imm32(2))};
+        if(mode==4) disp=lane;
+        if(mode==5) disp=ir.IAdd(disp,ir.Imm32(1));
+        const auto low=ir.IAdd(lo,disp);
+        const auto carry=ir.ILessThan(U32{low},mode==2?hi:mode==1?disp:lo,false);
+        const auto carry_word=ir.Select(carry,ir.Imm32(1),ir.Imm32(0));
+        const auto high=mode==3?hi:U32{ir.IAdd(U32{ir.IAdd(hi,ir.Imm32(0))},U32{carry_word})};
+        const auto base=Tlou2::Addr64Base(ir,U32{low},high,
+            ir.Imm32(mode==6?16u:0u),ir.Imm32(0),ir.Imm32(4),4);
+        const auto read=ir.ReadConst(base,ir.Imm32(3));
+        const auto use=ir.IAdd(read,ir.Imm32(1));
+#ifdef TLOU2_BASELINE_R58
+        assert(!RawR58::PlanAddr64Read(*read.Inst(),info));
+#endif
+        const bool valid=mode<2;
+        assert(Tlou2::LowerRawSrtReads(program)==(active&&valid?1u:0u));
+        if(active&&valid) {
+            assert(info.buffers.size()==1);
+            const auto sharp=info.buffers[0].GetSharp(info);
+            assert(sharp.base_address==0x12fffffff0ull && sharp.GetSize()==276);
+            const auto* load=use.Inst()->Arg(0).Inst();
+            assert(load->GetOpcode()==Opcode::ReadConstBuffer);
+            const auto eval=[&](auto&& self,Value word,u32 lane)->u32 {
+                if (word.IsImmediate()) return word.U32();
+                const auto* op=word.Inst();
+                const auto arg=[&](unsigned i){return self(self,op->Arg(i),lane);};
+                switch(op->GetOpcode()) {
+                case Opcode::GetUserData:return lane;
+                case Opcode::IAdd32:return arg(0)+arg(1);
+                case Opcode::BitwiseAnd32:return arg(0)&arg(1);
+                case Opcode::ShiftLeftLogical32:return arg(0)<<arg(1);
+                case Opcode::ShiftRightLogical32:return arg(0)>>arg(1);
+                default:std::abort();
+                }
+            };
+            for (u32 lane=0;lane<1024;++lane) {
+                const u32 d=(lane&63)*4, lower=ud[0]+d;
+                const u32 high=ud[1]+u32(lower<ud[0]);
+                const u64 expected=((u64(high)<<32)|lower)+20;
+                assert(sharp.base_address+4ull*eval(eval,load->Arg(1),lane)==expected);
+            }
+            assert(Tlou2::CountLiveRawSrtReads(program)==0);
+        } else assert(info.buffers.empty());
+    }
+#ifdef TLOU2_BASELINE_R58
+    if(active) std::puts("R58 vs R59: carry-correlated address resolves both equivalent compare forms; 5 unsafe forms rejected");
+#endif
     // GPU-side raw SRT choices: literal/hybrid addresses, correlated
     // select/PHI, reversed predecessor order, transactional budget, and
     // flattened ReadConstBuffer words. No global DMA is needed.
