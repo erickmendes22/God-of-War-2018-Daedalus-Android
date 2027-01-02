@@ -109,7 +109,8 @@ struct BufferResource {
             const auto hi_slot = sharp_fetch.offsets[1];
             const u32 high=(sharp_fetch.load_mask & 2)
                 ? flat[hi_slot] : sharp_fetch.immediates[1];
-            if ((high & 0xff00u) || !buffer.base_address || (buffer.base_address & 3u)) {
+            const u32 invalid_high_mask=post_op_dw1_mask?post_op_dw1_mask:0xff00u;
+            if ((high & invalid_high_mask) || !buffer.base_address || (buffer.base_address & 3u)) {
                 return AmdGpu::Buffer::Null();
             }
         } else if (post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {

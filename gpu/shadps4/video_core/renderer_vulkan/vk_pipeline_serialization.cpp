@@ -42,7 +42,7 @@ static u32 GowShaderVersion() {
            1024u * Shader::Tlou2::graphics_tables + 64u * u32(EmulatorSettings.tlou_storage_tables) + u32(EmulatorSettings.IsDirectMemoryAccessEnabled()) +
            2u * u32(Shader::gow_r64_image_atomics);
 }
-static constexpr u32 ShaderMetaVersion = 57u; // TLOU2 correlated raw scalar pointers
+static constexpr u32 ShaderMetaVersion = 58u; // TLOU2 bounded MUBUF ADDR64
 static constexpr u32 PipelineKeyVersion = 14u; // gow3: Info layout (ImageResource::needs_native)
 } // namespace Serialization
 

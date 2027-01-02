@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "shader_recompiler/frontend/translate/translate.h"
+#include "shader_recompiler/tlou2_gpu.h"
+#include "shader_recompiler/frontend/tlou2_addr64.h"
 
 namespace Shader::Gcn {
 
@@ -236,6 +238,19 @@ void Translator::BUFFER_LOAD(u32 num_dwords, bool is_inst_typed, bool is_buffer_
         buffer_info.inst_data_fmt.Assign(AmdGpu::DataFormat::FormatInvalid);
     }
     buffer_info.pc.Assign(pc);
+
+    // MUBUF ADDR64: use both VGPR address words, not an ordinary index/offset.
+    // The Linux port uses a computed guest memory read. The Android SRT pass
+    // can bind provable bounded forms without enabling direct memory access.
+    if (Tlou2::Enabled() && !is_inst_typed && !buffer_info.typed && mubuf.addr64 &&
+        scalar_width == 32) {
+        const auto pair=Tlou2::Addr64Base(ir,ir.GetVectorReg(vaddr),ir.GetVectorReg(vaddr+1),
+            ir.GetScalarReg(sharp),ir.GetScalarReg(sharp+1),soffset,u32(mubuf.offset));
+        const IR::VectorReg dst{inst.src[1].code};
+        for (u32 i=0;i<num_dwords;++i)
+            ir.SetVectorReg(dst+i,ir.ReadConst(pair,ir.Imm32(i)));
+        return;
+    }
 
     const IR::Value handle =
         ir.CompositeConstruct(ir.GetScalarReg(sharp), ir.GetScalarReg(sharp + 1),

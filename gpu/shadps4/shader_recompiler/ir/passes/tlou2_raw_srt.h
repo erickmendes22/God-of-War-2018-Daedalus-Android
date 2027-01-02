@@ -163,13 +163,100 @@ inline std::optional<RawSrtPlan> PlanRawSrtRead(const IR::Inst& read, const Info
     return plan;
 }
 
+// Prove a byte offset has no sub-dword bits. The bounded range check
+// separately proves that the sum cannot wrap.
+inline bool DwordAligned(IR::Value v,unsigned depth=0) {
+    using namespace IR;
+    if (depth>=16) return false;
+    if (v.IsImmediate()) return v.Type()==Type::U32 && !(v.U32()&3);
+    const auto* op=v.TryInst();
+    if (!op || op->NumArgs()!=2) return false;
+    const auto a=op->Arg(0),b=op->Arg(1);
+    switch (op->GetOpcode()) {
+    case Opcode::ShiftLeftLogical32:
+        return b.IsImmediate() && b.U32()>=2 && b.U32()<32;
+    case Opcode::BitwiseAnd32:
+    case Opcode::IMul32:
+        return DwordAligned(a,depth+1)||DwordAligned(b,depth+1);
+    case Opcode::IAdd32:
+    case Opcode::ISub32:
+    case Opcode::BitwiseOr32:
+        return DwordAligned(a,depth+1)&&DwordAligned(b,depth+1);
+    default:return false;
+    }
+}
+
+struct Addr64Plan {
+    RawSrtPlan resources;
+    IR::Value displacement;
+    IR::Value scalar;
+};
+inline std::optional<Addr64Plan> PlanAddr64Read(const IR::Inst& read,const Info& info) {
+    using namespace IR;
+    if (read.GetOpcode()!=Opcode::ReadConst || read.Flags<u32>() ||
+        !read.Arg(1).IsImmediate() || read.Arg(1).U32()>15) return {};
+    const auto* unpack=read.Arg(0).TryInst();
+    if (!unpack || unpack->GetOpcode()!=Opcode::UnpackUint2x32) return {};
+    const auto* sum=unpack->Arg(0).TryInst();
+    if (!sum || sum->GetOpcode()!=Opcode::IAdd64) return {};
+    const auto* pair_sum=sum->Arg(0).TryInst();
+    const auto* extend=sum->Arg(1).TryInst();
+    if (!pair_sum || pair_sum->GetOpcode()!=Opcode::IAdd64 ||
+        !extend || extend->GetOpcode()!=Opcode::ConvertU64U32) return {};
+    const auto scalar=extend->Arg(0);
+    std::array<const Inst*,2> pair{};
+    for (unsigned i=0;i<2;++i) {
+        const auto* pack=pair_sum->Arg(i).TryInst();
+        if (!pack || pack->GetOpcode()!=Opcode::PackUint2x32) return {};
+        pair[i]=pack->Arg(0).TryInst();
+        if (!pair[i] || pair[i]->GetOpcode()!=Opcode::CompositeConstructU32x2)
+            return {};
+    }
+    constexpr u32 max_bytes=64u<<20;
+    for (unsigned i=0;i<2;++i) {
+        // Either the V# or the VGPR pair is the invariant base. The other
+        // must be a provably zero-high, dword-aligned finite displacement.
+        const auto lo=ResolveRawSrtWord(pair[i]->Arg(0),info);
+        auto high=pair[i]->Arg(1);
+        bool masked_high=false;
+        if (const auto* mask=high.TryInst();mask && mask->GetOpcode()==Opcode::BitwiseAnd32 &&
+            mask->Arg(1).IsImmediate() && mask->Arg(1).U32()==0xffff) {
+            high=mask->Arg(0);masked_high=true;
+        }
+        const auto hi=ResolveRawSrtWord(high,info);
+        if (!lo || !hi) continue;
+        const auto disp=pair[1-i]->Arg(0);
+        auto disp_hi=pair[1-i]->Arg(1);
+        if (const auto* mask=disp_hi.TryInst();mask && mask->GetOpcode()==Opcode::BitwiseAnd32 &&
+            mask->Arg(0).IsImmediate() && mask->Arg(1).IsImmediate())
+            disp_hi=Value{mask->Arg(0).U32()&mask->Arg(1).U32()};
+        if (!disp_hi.IsImmediate() || disp_hi.U32()!=0 ||
+            !DwordAligned(disp) || !DwordAligned(scalar)) continue;
+        const auto a=BoundScalarTable(disp,max_bytes);
+        const auto b=BoundScalarTable(scalar,max_bytes);
+        if (!a || !b) continue;
+        const u64 bytes=u64(a->last)+b->last+4ull*(read.Arg(1).U32()+1);
+        if (bytes>max_bytes) continue;
+        auto descriptor=MakeRawSrtDescriptor(*lo,*hi,u32(bytes));
+        if (!descriptor || (!masked_high && !hi->from_flat && (hi->value&0xffffff00u)))
+            continue;
+        // Unlike V# high, the absolute VGPR high word has no flag bits.
+        if (!masked_high) descriptor->post_op_dw1_mask=0xffffff00u;
+        RawSrtPlan plan{};
+        plan.descriptors[0]=*descriptor;plan.count=1;
+        return Addr64Plan{plan,disp,scalar};
+    }
+    return {};
+}
+
 inline std::optional<BufferResource> RawSrtDescriptor(const IR::Inst& read, const Info& info) {
     const auto plan=PlanRawSrtRead(read,info);
     return plan && plan->count==1?std::optional{plan->descriptors[0]}:std::nullopt;
 }
 
 inline bool SameRawSrtPointer(const BufferResource& a,const BufferResource& b) {
-    return a.post_op==b.post_op && a.sharp_fetch.load_mask==b.sharp_fetch.load_mask &&
+    return a.post_op==b.post_op && a.post_op_dw1_mask==b.post_op_dw1_mask &&
+        a.sharp_fetch.load_mask==b.sharp_fetch.load_mask &&
         a.sharp_fetch.offsets==b.sharp_fetch.offsets &&
         a.sharp_fetch.immediates[0]==b.sharp_fetch.immediates[0] &&
         a.sharp_fetch.immediates[1]==b.sharp_fetch.immediates[1];
@@ -183,8 +270,15 @@ inline u32 LowerRawSrtReads(IR::Program& program) {
     for (auto* block:program.post_order_blocks) {
         for (auto it=block->begin();it!=block->end();) {
             auto& read=*it++;
-            if (!read.HasUses()) continue;
-            const auto plan=PlanRawSrtRead(read,info);
+            if (!read.HasUses() || read.GetOpcode()!=Opcode::ReadConst) continue;
+            auto plan=PlanRawSrtRead(read,info);
+            Value index=read.Arg(1);
+            IREmitter ir{*block,Block::InstructionList::s_iterator_to(read)};
+            std::optional<Addr64Plan> addr64;
+            if (!plan) {
+                addr64=PlanAddr64Read(read,info);
+                if (addr64) plan=addr64->resources;
+            }
             if (!plan) continue;
             // Commit bindings only if the entire correlated plan fits.
             auto buffers=info.buffers;
@@ -206,10 +300,14 @@ inline u32 LowerRawSrtReads(IR::Program& program) {
             }
             if (!valid) continue;
             info.buffers=std::move(buffers);
-            IREmitter ir{*block,Block::InstructionList::s_iterator_to(read)};
+            if (addr64) {
+                const auto byte_offset=ir.IAdd(U32{addr64->displacement},U32{addr64->scalar});
+                const auto dword=ir.ShiftRightLogical(byte_offset,ir.Imm32(2));
+                index=ir.IAdd(U32{dword},U32{read.Arg(1)});
+            }
             std::array<U32,4> values;
             for (unsigned side=0;side<plan->count;++side)
-                values[side]=ir.ReadConstBuffer(ir.Imm32(binding[side]),U32{read.Arg(1)},{});
+                values[side]=ir.ReadConstBuffer(ir.Imm32(binding[side]),U32{index},{});
             Value result=values[plan->count-1];
             if (plan->phi) {
                 // This phase runs after SSA repair. Insert the selector in

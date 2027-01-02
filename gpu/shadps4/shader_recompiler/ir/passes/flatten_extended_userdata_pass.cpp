@@ -1737,6 +1737,10 @@ void FlattenExtendedUserdataPass(IR::Program& program, const ResourceDiscoveryLi
         }
 
         IR::Inst* base = inst->Arg(0).TryInst();
+        // ADDR64 is per lane; do not send its computed address to the CPU
+        // SRT walker, including when compiling on the x86 reference host.
+        if (Tlou2::Enabled() && base && base->GetOpcode()==IR::Opcode::UnpackUint2x32)
+            continue;
 #ifndef ARCH_X86_64
         if (Tlou2::Enabled()) {
             if (!base || base->NumArgs()<2 ||

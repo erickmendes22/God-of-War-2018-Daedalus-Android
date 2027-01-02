@@ -216,3 +216,33 @@ invalid plans stay rejected. Full original and TLOU2 GPU IR suites passed,
 including 64-bit flag preservation, interpolation, fog, HTile, HDR and
 layered-light fixtures. These are synthetic tests, not replays of the 82
 unavailable original shader programs. No APK was generated.
+
+## R58 MUBUF ADDR64 source checkpoint (not an APK)
+
+The Linux shader frontend reconstructs the full per-lane ADDR64 address
+used by character matrices, hair, transparency and particles. The TLOU2
+frontend now produces that same 64-bit expression via Addr64Base, instead
+of incorrectly taking the two VGPRs as ordinary buffer offset/index.
+The CPU walker skips these per-lane expressions, including on the x86
+reference host. The final compiler pass converts two bounded cases
+(invariant V# base or invariant VGPR base with zero-high displacement)
+into an ordinary synchronized SSBO, preserving scalar/immediate offsets,
+dword alignment, 40-bit pointer and the full access length. A VGPR absolute
+address checks all high bits; V# flags remain masked. Resource allocation
+remains atomic. Cache metadata version 58.
+
+R57's real published raw-pass code fails both bounded address forms.
+R58 resolves both; six unsafe forms (unknown high, misalignment,
+unbounded displacement, excessive range, null base, unaligned scalar)
+are rejected. The fixture evaluates 1,024 lane inputs per supported form
+against a separate byte-address model. The original profile is unchanged.
+Full GPU IR fixture, prior SRT, fog, HDR, HTile and layered-light tests,
+host regression suite and ARM64 syntax checks are the acceptance checks.
+
+Arbitrary per-lane absolute addresses are NOT yet implemented without
+direct memory access; they stay in live unresolved counts. The SPIR-V
+fallback for these newly translated computed addresses returns zero
+rather than reading unrelated SGPR0, and is not a correctness solution
+for a valid unmapped address. Global DMA and SYSMEM settings are unchanged.
+The Linux direct-memory fault/arena mechanism cannot simply be enabled as
+a substitute for the still-missing address mapping path. No APK generated.

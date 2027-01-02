@@ -17,6 +17,7 @@
 #include "srt_fixture.inc"
 
 #include "shader_recompiler/frontend/tlou2_vertex.h"
+#include "shader_recompiler/frontend/tlou2_addr64.h"
 #include <csignal>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -910,6 +911,70 @@ int main(int argc, char**) {
             assert(b.primary==kind && b.auxiliary==aux);
         }
     }
+    // Exact Linux ADDR64 IR shape: a 64-bit base, a 64-bit VGPR pair,
+    // a scalar and immediate byte offset, then a dword read. R57 did not
+    // lower these; neither unknown high words nor unsafe offsets are guessed.
+    for (unsigned mode=0;mode<8;++mode) {
+        Common::ObjectPool<Inst> pool(128);
+        Info info{};Block block(pool);Program program(info);
+        program.blocks={&block};program.post_order_blocks={&block};
+        std::array<u32,16> ud{0x1000,0x12,0x01000000};
+        info.user_data=ud;info.flattened_ud_buf.assign(ud.begin(),ud.end());
+        IREmitter ir(block);
+        auto lo=ir.GetUserData(ScalarReg::S0),hi=ir.GetUserData(ScalarReg::S1);
+        auto lane=ir.GetUserData(ScalarReg::S2);
+        auto disp=U32{ir.ShiftLeftLogical(ir.BitwiseAnd(lane,ir.Imm32(63)),ir.Imm32(2))};
+        Value vlow=disp,vhigh=ir.Imm32(0u),blow=lo,bhigh=hi;
+        if (mode==1) {vlow=lo;vhigh=hi;blow=disp;bhigh=ir.Imm32(0u);}
+        if (mode==2) vhigh=lane;
+        if (mode==3) vlow=ir.IAdd(disp,ir.Imm32(1));
+        if (mode==4) vlow=lane;
+        if (mode==5) vlow=ir.Imm32(0x4000000u);
+        if (mode==6) {blow=ir.Imm32(0u);bhigh=ir.Imm32(0u);}
+        const auto base=Tlou2::Addr64Base(ir,U32{vlow},U32{vhigh},U32{blow},U32{bhigh},
+                                        ir.Imm32(mode==7?2u:4u),4);
+        const auto read=ir.ReadConst(base,ir.Imm32(3));
+        const auto use=ir.IAdd(read,ir.Imm32(1));
+#ifdef TLOU2_BASELINE_R57
+        assert(!RawR57::PlanRawSrtRead(*read.Inst(),info));
+#endif
+        const auto n=Tlou2::LowerRawSrtReads(program);
+        const bool valid=mode==0||mode==1;
+        assert(n==(active&&valid?1u:0u));
+        if (active&&valid) {
+            assert(info.buffers.size()==1);
+            const auto sharp=info.buffers[0].GetSharp(info);
+            assert(sharp.base_address==0x1200001000ull);
+            assert(sharp.GetSize()==276);
+            info.flattened_ud_buf[1]=0x10012u;
+            const auto checked=info.buffers[0].GetSharp(info);
+            assert(checked.base_address==(mode==0?0x1200001000ull:1ull));
+            const auto* load=use.Inst()->Arg(0).Inst();
+            assert(load->GetOpcode()==Opcode::ReadConstBuffer);
+            const auto eval=[&](auto&& self,Value word,u32 lane)->u32 {
+                if (word.IsImmediate()) return word.U32();
+                const auto* op=word.Inst();
+                const auto arg=[&](unsigned i){return self(self,op->Arg(i),lane);};
+                switch(op->GetOpcode()) {
+                case Opcode::GetUserData:return lane;
+                case Opcode::IAdd32:return arg(0)+arg(1);
+                case Opcode::BitwiseAnd32:return arg(0)&arg(1);
+                case Opcode::ShiftLeftLogical32:return arg(0)<<arg(1);
+                case Opcode::ShiftRightLogical32:return arg(0)>>arg(1);
+                default:std::abort();
+                }
+            };
+            for (u32 lane=0;lane<1024;++lane) {
+                const u64 guest=sharp.base_address+4ull*(lane&63)+8+12;
+                assert(sharp.base_address+4ull*eval(eval,load->Arg(1),lane)==guest);
+                assert(guest+4<=sharp.base_address+sharp.GetSize());
+            }
+            assert(Tlou2::CountLiveRawSrtReads(program)==0);
+        } else assert(info.buffers.empty());
+    }
+#ifdef TLOU2_BASELINE_R57
+    if(active) std::puts("R57 vs R58: 2 bounded ADDR64 address forms lower, 6 unsafe forms rejected");
+#endif
     // GPU-side raw SRT choices: literal/hybrid addresses, correlated
     // select/PHI, reversed predecessor order, transactional budget, and
     // flattened ReadConstBuffer words. No global DMA is needed.
