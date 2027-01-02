@@ -130,6 +130,7 @@ public:
 
     /// Processes the fault buffer.
     void ProcessFaultBuffer();
+    void ResolveDmaFaultRange(VAddr start, VAddr end);
     void RecordEarlyReadbacks();
 
     /// Synchronizes all buffers needed for DMA.

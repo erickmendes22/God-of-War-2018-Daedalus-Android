@@ -315,3 +315,24 @@ SRT/fog/HDR/HTile/layered-light fixtures. Six affected ARM64 translation
 units passed syntax checking. Actual 82 historical shader programs and
 visual output remain unverified; these are comparative synthetic tests,
 not an APK or a claim of complete graphical correctness.
+
+## R62 dynamic SRT fault recovery source checkpoint (not an APK)
+
+The existing indirect-read infrastructure had a forward-progress issue:
+the fault resolver calls ObtainBuffer on the faulted page; a 16-KiB
+read-only page can use the temporary stream buffer and never be made
+resident in the sparse device-address table. ResolveDmaFaultRange now
+validates the guest mapping, clips to full sparse pages, splits at arena
+boundaries, forces residency, and synchronizes the actual mapped bytes.
+The fault bitmap parser retains unserved bits when its output queue
+fills; unlike the previous code, the next scan can recover them. Use
+512 guest pages per invocation, matching the Linux grouping, and leave
+all unvisited words untouched on overflow. The unmodified settings
+still disable global DMA; the change is preparation for the selective
+dynamic SRT backend, not a claim that arbitrary pointers already work.
+
+Synthetic comparison: 131,072 queued pages, prior parser loses 130,049 on
+overflow; current model drains all in 129 scans, with 10,000 arena-boundary
+checks plus invalid/partial mapping cases. The actual modified GLSL
+compiled to Vulkan 1.2 SPIR-V; ARM64 syntax of buffer cache, fault manager
+and rasterizer passed. No SYSMEM, no APK.

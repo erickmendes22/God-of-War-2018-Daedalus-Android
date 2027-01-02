@@ -21,6 +21,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/tlou2_dma_fault.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -717,6 +718,33 @@ bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
 
 void BufferCache::ProcessFaultBuffer() {
     fault_manager->ProcessFaultBuffer();
+}
+
+void BufferCache::ResolveDmaFaultRange(VAddr start,VAddr end) {
+    const auto requested=Tlou2Dma::FullMappedPages(start,end,block_size);
+    if (!requested) return;
+    std::vector<Tlou2Dma::Range> mapped;
+    rasterizer.ForEachMappedRangeInRange(start,end-start,[&](const auto& range) {
+        if (const auto full=Tlou2Dma::FullMappedPages(range.lower(),range.upper(),block_size))
+            mapped.push_back(*full);
+    });
+    for (const auto& range:mapped) {
+        for (VAddr addr=range.begin;addr<range.end;) {
+            const auto limit=Tlou2Dma::FaultChunkEnd(addr,range.end,arena_page_size);
+            const auto bytes=memory->ClampRangeSize(addr,limit-addr)&~(u64(block_size)-1);
+            if (!bytes || !rasterizer.IsMapped(addr,bytes)) {
+                addr+=block_size;continue;
+            }
+            // A 16-KiB miss must become sparse-resident. ObtainBuffer
+            // would instead return a temporary stream buffer at this size.
+            texture_cache.ResolveReadbacks(addr,bytes,true,ReadbackSource::BufferObtain);
+            const u64 first=addr>>block_shift,last=(addr+bytes-1)>>block_shift;
+            const auto* arena=GetArena(first,last);
+            EnsureResident(arena,first,last);
+            SynchronizeMemory(arena,addr,static_cast<u32>(bytes),false,false);
+            addr+=bytes;
+        }
+    }
 }
 
 void BufferCache::MapMemory(VAddr addr, u64 size) {

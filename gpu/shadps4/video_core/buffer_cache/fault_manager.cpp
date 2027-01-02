@@ -5,6 +5,7 @@
 #include "common/div_ceil.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/fault_manager.h"
+#include "video_core/buffer_cache/tlou2_dma_fault.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -164,8 +165,8 @@ void FaultManager::ProcessFaultBuffer() {
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fault_process_pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fault_process_pipeline_layout, 0,
                                 writes);
-    // 1 bit per page, 32 pages per workgroup
-    const u32 num_threads = sparse_num_pages / 32;
+    // 1 bit per page; 512 pages per invocation (16 bitmap words).
+    const u32 num_threads = static_cast<u32>(Common::DivCeil(sparse_num_pages,u64{512}));
     const u32 num_workgroups = Common::DivCeil(num_threads, 64u);
     cmdbuf.dispatch(num_workgroups, 1, 1);
 
@@ -185,14 +186,14 @@ void FaultManager::ProcessFaultBuffer() {
         if (fault_buf[0] >= MaxPageFaults)
             GowGraphicsLog::dmaOverflow.fetch_add(1, std::memory_order_relaxed);
         for (u32 i = 1; i <= fault_count; ++i) {
+            if (!Tlou2Dma::ValidFaultPage(fault_buf[i],sparse_pagesize,sparse_num_pages))
+                continue;
             fault_ranges.Add(fault_buf[i], sparse_pagesize);
             GowGraphicsLog::Record(GowGraphicsLog::MissingPage, 6, 0, 0, fault_buf[i], sparse_pagesize, 0);
             LOG_INFO(Render_Vulkan, "Accessed non-GPU cached memory at {:#x}", fault_buf[i]);
         }
         fault_ranges.ForEach([&](VAddr start, VAddr end) {
-            ASSERT_MSG((end - start) <= std::numeric_limits<u32>::max(),
-                       "Buffer size is too large");
-            (void)buffer_cache.ObtainBuffer(start, end - start, false);
+            buffer_cache.ResolveDmaFaultRange(start,end);
         });
         fault_areas[area] = 0;
     });
