@@ -463,6 +463,7 @@ void EmitContext::DefineInputs() {
             const Id attr_id = [&] {
                 const auto bind_location = input.param_index + (has_clip_distance_inputs ? 1 : 0);
                 if (primary == Qualifier::PerVertex &&
+                    !profile.supports_amd_shader_explicit_vertex_parameter &&
                     profile.supports_fragment_shader_barycentric) {
                     return Name(DefineInput(TypeArray(type, ConstU32(3U)), bind_location),
                                 fmt::format("fs_in_attr{}_p", i));

@@ -68,6 +68,7 @@ public:
     void Translate(IR::Block* block, u32 pc, IR::Condition cond,
                    std::span<const GcnInst> inst_list);
     void TranslateInstruction(const GcnInst& inst);
+    void SetMixedInterpolationMask(u32 mask) { mixed_interpolation_mask=mask; }
 
     // Instruction categories
     void EmitPrologue(IR::Block* first_block);
@@ -394,6 +395,7 @@ private:
     u32 next_vgpr_num;
     std::unordered_map<u32, IR::VectorReg> vgpr_map;
     std::array<IR::Attribute, MaxInterpVgpr> vgpr_to_interp{};
+    u32 mixed_interpolation_mask{};
     std::optional<FetchShaderData> fetch_data{};
     bool opcode_missing = false;
     u32 pc{};

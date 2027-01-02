@@ -288,3 +288,30 @@ Original and TLOU2 GPU IR, prior comparative tests, full host suite and
 four affected ARM64 syntax checks passed. No SYSMEM or DMA switch and no
 APK. Arbitrary GPU-derived pointer values and the original historical 82
 shader programs remain outside the verified coverage.
+
+## R61 mixed varying and scalar per-vertex source checkpoint (not an APK)
+
+A decoded fragment shader may read one location via both V_INTERP_P1/P2
+and V_INTERP_MOV. The Linux reference reports overlapping qualifier use;
+on a device with a real AMD explicit-parameter or KHR barycentric path,
+select existing manual interpolation only for overlapping locations in the
+TLOU2 profile. This preserves smooth results alongside explicit vertex
+reads without switching every fragment input to manual interpolation.
+On a device without either vertex-parameter feature, preserve the R57
+mixed flat/smooth fallback; Linux's geometry-shader emulation is not
+implemented by this change.
+
+Fix scalar per-vertex access in the SPIR-V backend: KHR arrays of scalar
+inputs take one array index; AMD loaded scalar values are already scalars,
+not vectors that can be extracted. Keep AMD's input shape when both
+extensions are available, consistent with the existing AMD-first extension
+selection. Cache metadata version 61.
+
+`tests/tlou2/per_vertex.py` compiles the actual R60 source body: scalar
+KHR and AMD cases abort; current helper passes both, with six vector
+controls preserved. The GPU IR suite checks 2,048 ordered attribute
+pairings, 60 scalar/vector vertex/component/path cases, and all existing
+SRT/fog/HDR/HTile/layered-light fixtures. Six affected ARM64 translation
+units passed syntax checking. Actual 82 historical shader programs and
+visual output remain unverified; these are comparative synthetic tests,
+not an APK or a claim of complete graphical correctness.

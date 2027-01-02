@@ -18,6 +18,8 @@
 
 #include "shader_recompiler/frontend/tlou2_vertex.h"
 #include "shader_recompiler/frontend/tlou2_addr64.h"
+#include "shader_recompiler/frontend/tlou2_interp.h"
+#include "shader_recompiler/backend/spirv/tlou2_per_vertex.h"
 #include <csignal>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -911,6 +913,49 @@ int main(int argc, char**) {
             assert(b.primary==kind && b.auxiliary==aux);
         }
     }
+    // Per-attribute manual interpolation: R60 had only a whole-profile
+    // switch and could set an overlapping input to contradictory qualifiers.
+    for (u32 smooth=0;smooth<32;++smooth) for(u32 mov=0;mov<32;++mov) {
+        using Gcn::Opcode;
+        std::array<Gcn::GcnInst,2> insts{};
+        insts[0].opcode=Opcode::V_INTERP_P2_F32;
+        insts[0].control.vintrp.attr=smooth;
+        insts[1].opcode=Opcode::V_INTERP_MOV_F32;
+        insts[1].control.vintrp.attr=mov;
+        const u32 expected=smooth==mov?1u<<smooth:0;
+        assert(Tlou2::MixedInterpolationMask(insts,active,true)==(active?expected:0));
+        assert(Tlou2::MixedInterpolationMask(insts,active,false)==0);
+        std::swap(insts[0],insts[1]);
+        assert(Tlou2::MixedInterpolationMask(insts,active,true)==(active?expected:0));
+    }
+    {
+        struct MockCtx {
+            u32 access_indices{},extracts{},loads{};
+            u32 ConstU32(u32 v){return v;}
+            u32 OpCompositeExtract(u32,u32 value,u32 comp){++extracts;return value+comp;}
+            u32 OpAccessChain(u32,u32 id,u32 vertex){access_indices=1;return id+vertex;}
+            u32 OpAccessChain(u32,u32 id,u32 vertex,u32 comp){access_indices=2;return id+vertex+comp;}
+            u32 OpLoad(u32,u32 ptr){++loads;return ptr;}
+        };
+        struct Param {
+            u32 id=100,pointer_type=1,component_type=2,num_components=1;
+            std::array<u32,3> id_array{200,300,400};
+            bool is_loaded=false;
+        };
+        // R60 asserted on scalar inputs (num_components > 1). The actual
+        // producer helper now uses exactly one array index, not two.
+        for(u32 comps=1;comps<=4;++comps) for(u32 v=0;v<3;++v)
+            for(u32 c=0;c<comps;++c) for(bool loaded:{false,true}) {
+                Param p{};p.num_components=comps;p.is_loaded=loaded;
+                MockCtx ctx{};
+                auto value=Backend::SPIRV::ReadPerVertexParam(ctx,p,c,v);
+                assert(value==(loaded?p.id_array[v]+c:p.id+v+c));
+                assert(ctx.access_indices==(loaded?0u:comps==1?1u:2u));
+                assert(ctx.extracts==u32(loaded&&comps>1));
+                assert(ctx.loads==u32(!loaded));
+            }
+    }
+    if(active) std::puts("R61 mixed attribute selection: 2048 ordered pairs and scalar/vector per-vertex accesses OK");
     // Exact Linux ADDR64 IR shape: a 64-bit base, a 64-bit VGPR pair,
     // a scalar and immediate byte offset, then a dword read. R57 did not
     // lower these; neither unknown high words nor unsafe offsets are guessed.

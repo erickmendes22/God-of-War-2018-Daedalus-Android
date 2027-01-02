@@ -54,15 +54,16 @@ void Translator::EmitVectorInterpolation(const GcnInst& inst) {
 // VINTRP
 
 void Translator::V_INTERP_P1_F32(const GcnInst& inst) {
-    if (!profile.needs_manual_interpolation) {
+    const u32 attr_index = inst.control.vintrp.attr;
+    if (!profile.needs_manual_interpolation && !(attr_index<32 && (mixed_interpolation_mask&(1u<<attr_index)))) {
         return;
     }
-    const u32 attr_index = inst.control.vintrp.attr;
     const auto& attr = runtime_info.hw.fs.inputs[attr_index];
     if (attr.IsDefault()) {
         return;
     }
     // VDST = P10 * VSRC + P0
+    info.fs_interpolation[attr_index].primary=Qualifier::PerVertex;
     const IR::Attribute attrib = IR::Attribute::Param0 + attr_index;
     const IR::F32 p0 = ir.GetAttribute(attrib, inst.control.vintrp.chan, 0);
     const IR::F32 p1 = ir.GetAttribute(attrib, inst.control.vintrp.chan, 1);
@@ -82,7 +83,7 @@ void Translator::V_INTERP_P2_F32(const GcnInst& inst) {
         return;
     }
     ASSERT(!attr.is_flat);
-    if (!profile.needs_manual_interpolation) {
+    if (!profile.needs_manual_interpolation && !(attr_index<32 && (mixed_interpolation_mask&(1u<<attr_index)))) {
         interp = GetInterpolation(vgpr_to_interp[inst.src[0].code]);
         SetDst(inst.dst[0], ir.GetAttribute(attrib, inst.control.vintrp.chan));
         return;

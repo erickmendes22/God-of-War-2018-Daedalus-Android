@@ -5,6 +5,7 @@
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/backend/spirv/tlou2_per_vertex.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/ir/microinstruction.h"
 #include "shader_recompiler/ir/patch.h"
@@ -109,15 +110,8 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
         const auto& param{ctx.input_params.at(param_index)};
         const Id value = [&] {
             if (param.is_array) {
-                ASSERT(param.num_components > 1);
-                if (param.is_loaded) {
-                    return ctx.OpCompositeExtract(param.component_type, param.id_array[index],
-                                                  comp);
-                } else {
-                    return ctx.OpLoad(param.component_type,
-                                      ctx.OpAccessChain(param.pointer_type, param.id,
-                                                        ctx.ConstU32(index), ctx.ConstU32(comp)));
-                }
+                ASSERT(comp<param.num_components && (!param.is_loaded || index<3));
+                return ReadPerVertexParam(ctx,param,comp,index);
             } else {
                 ASSERT(!param.is_loaded);
                 if (param.num_components > 1) {
