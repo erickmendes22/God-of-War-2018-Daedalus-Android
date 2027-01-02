@@ -46,7 +46,7 @@ python3 -B "$boost/apply_gow47.py"
 python3 -B "$boost/apply_gow49.py"
 cp "$boost"/{er16_tiling.h,er15.h,er15_poll.h,er11_release.h,test_er11_ir3.cpp,er11_sat.h,er11_address.h,er13_shader.h} src/freedreno/vulkan/
 cp "$boost"/{er13_shader.h,er13_hints.h,er11_address.h} src/freedreno/ir3/
-for patch in Turnip-TLOU2-SRT-R48.patch Turnip-TLOU2-SRT-R52-descriptor-safety.patch Turnip-TLOU2-SRT-R53-fs-prefetch.patch; do
+for patch in Turnip-TLOU2-SRT-R48.patch Turnip-TLOU2-SRT-R52-descriptor-safety.patch Turnip-TLOU2-SRT-R53-fs-prefetch.patch Turnip-TLOU2-SRT-R63-ubo-ranges.patch; do
     git apply --check "$patchdir/$patch"
     git apply "$patchdir/$patch"
 done

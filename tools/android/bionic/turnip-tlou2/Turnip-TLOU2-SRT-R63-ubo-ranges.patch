@@ -1,0 +1,48 @@
+diff --git a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+index 4e33667..892484b 100644
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -13,9 +13,9 @@ static inline bool
+ get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
+                    uint32_t alignment, struct ir3_ubo_range *r)
+ {
+-   uint32_t offset =
++   uint64_t offset =
+       nir_intrinsic_has_range_base(instr) ? nir_intrinsic_range_base(instr) : 0;
+-   uint32_t size = nir_intrinsic_range(instr);
++   uint64_t size = nir_intrinsic_range(instr);
+ 
+    /* If the offset is constant, the range is trivial (and NIR may not have
+     * figured it out).
+@@ -28,11 +28,14 @@ get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
+    }
+ 
+    /* If we haven't figured out the range accessed in the UBO, bail. */
+-   if (size == ~0)
++   const uint64_t granularity = (uint64_t)alignment * 16;
++   if (!size || size == UINT32_MAX || !granularity ||
++       offset > UINT32_MAX || size > UINT32_MAX - offset ||
++       offset + size > UINT32_MAX - (granularity - 1))
+       return false;
+ 
+-   r->start = ROUND_DOWN_TO(offset, alignment * 16);
+-   r->end = align(offset + size, alignment * 16);
++   r->start = offset & ~(granularity - 1);
++   r->end = (offset + size + granularity - 1) & ~(granularity - 1);
+ 
+    return true;
+ }
+@@ -115,9 +118,13 @@ merge_neighbors(struct ir3_ubo_analysis_state *state, int index)
+       /* Merge B into A. */
+       a->start = MIN2(a->start, b->start);
+       a->end = MAX2(a->end, b->end);
++      /* Every source range must have the speculation proof. */
++      a->can_speculate &= b->can_speculate;
+ 
+       /* Swap the last enabled range into B's now unused slot */
+       *b = state->range[--state->num_enabled];
++      /* Revisit the swapped slot, including any newly adjacent range. */
++      i = index;
+    }
+ }
+ 
