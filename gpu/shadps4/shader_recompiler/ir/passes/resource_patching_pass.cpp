@@ -3,7 +3,7 @@
 
 #include "tlou2_srt_offset.h"
 #include "tlou2_dynamic_vsharp.h"
-#include <unordered_set>
+#include <unordered_map>
 #include "shader_recompiler/tlou2_table_limits.h"
 #include "shader_recompiler/ir/passes/tlou2_cube.h"
 #include "shader_recompiler/ir/passes/tlou2_sample_index.h"
@@ -230,12 +230,12 @@ SharpFetch<T> ConstructSharpFetch(const SharpReference& sharp) {
 
 // A table-indexed scalar or a GPU-only source cannot be represented by a
 // fixed CPU V# binding. Preserve the original handle, not the peeled source.
-static bool TryDynamicVsharp(const ResourceDiscovery& resource, Info& info) {
-    if (!Tlou2::Enabled() || !EmulatorSettings.tlou_dynamic_srt) return false;
+static IR::Value TryDynamicVsharp(const ResourceDiscovery& resource, Info& info) {
+    if (!Tlou2::Enabled() || !EmulatorSettings.tlou_dynamic_srt) return {};
     auto& inst=*resource.user;
-    if (!inst.HasUses() || IsBufferStore(inst)) return false;
+    if (!inst.HasUses() || IsBufferStore(inst)) return {};
     const auto& sharp=resource.sharps[0];
-    if (sharp.num_dwords!=4) return false;
+    if (sharp.num_dwords!=4) return {};
     bool dynamic=false;
     for (unsigned i=0;i<4;++i) {
         const auto word=sharp.dwords[i];
@@ -246,12 +246,9 @@ static bool TryDynamicVsharp(const ResourceDiscovery& resource, Info& info) {
         if (slot==UNKNOWN_LOCATION || slot>=info.FlatUserData().size() ||
             info.FindScalarTable(slot)) dynamic=true;
     }
-    if (!dynamic) return false;
+    if (!dynamic) return {};
     IR::IREmitter ir{*inst.GetParent(),IR::Block::InstructionList::s_iterator_to(inst)};
-    const auto value=Tlou2::DynamicVsharpRead(ir,inst);
-    if (value.IsEmpty()) return false;
-    inst.ReplaceUsesWith(value);
-    return true;
+    return Tlou2::DynamicVsharpRead(ir,inst);
 }
 
 void PatchBufferSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
@@ -1272,11 +1269,12 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     }
     size_t table_index = 0;
     Descriptors descriptors{info};
-    std::unordered_set<IR::Inst*> dynamic_vsharps;
+    std::unordered_map<IR::Inst*,IR::Value> dynamic_vsharps;
     for (const auto& usage : resources) {
         IR::Inst& inst = *usage.user;
         if (IsBufferInstruction(inst)) {
-            if (TryDynamicVsharp(usage,info)) dynamic_vsharps.insert(&inst);
+            if (auto value=TryDynamicVsharp(usage,info); !value.IsEmpty())
+                dynamic_vsharps.emplace(&inst,value);
             else PatchBufferSharp(usage, info, descriptors, profile);
         } else if (IsImageInstruction(inst)) {
             PatchImageSharp(tables.empty() ? TableMatch{} : tables[table_index++],
@@ -1300,6 +1298,11 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
             PatchGlobalDataShareAccess(inst, info, descriptors, profile);
         }
     }
+    // SharpReference and TableMatch contain borrowed IR Values from the
+    // original resource discovery. Do not invalidate those instructions
+    // until both binding passes have consumed them. Replacement then
+    // updates the actual uses in both old and newly emitted expressions.
+    for (const auto& [inst,value]:dynamic_vsharps) inst->ReplaceUsesWith(value);
 }
 
 } // namespace Shader::Optimization
