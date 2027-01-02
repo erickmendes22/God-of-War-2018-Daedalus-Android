@@ -721,6 +721,7 @@ void BufferCache::ProcessFaultBuffer() {
 }
 
 void BufferCache::ResolveDmaFaultRange(VAddr start,VAddr end) {
+    ApplyDmaRevocations();
     const auto requested=Tlou2Dma::FullMappedPages(start,end,block_size);
     if (!requested) return;
     std::vector<Tlou2Dma::Range> mapped;
@@ -742,6 +743,7 @@ void BufferCache::ResolveDmaFaultRange(VAddr start,VAddr end) {
             const auto* arena=GetArena(first,last);
             EnsureResident(arena,first,last);
             SynchronizeMemory(arena,addr,static_cast<u32>(bytes),false,false);
+            if (EmulatorSettings.tlou_dynamic_srt) PublishDmaRange(arena,first,last);
             addr+=bytes;
         }
     }
@@ -752,18 +754,61 @@ void BufferCache::MapMemory(VAddr addr, u64 size) {
     memory_tracker->Remap(addr, size, gpu_modified_ranges);
 }
 
-void BufferCache::SynchronizeDmaBuffers() {
-    for (const auto& range : resident_ranges) {
-        const u64 page = range.start >> (arena_page_bits - block_shift);
-        const VAddr device_addr = range.start << block_shift;
-        const u64 size = (range.end - range.start) << block_shift;
-        if (!IsRegionCpuModified(device_addr, size)) {
-            continue;
-        }
-        rasterizer.ForEachMappedRangeInRange(device_addr, size, [&](const auto& mapped) {
-            const u64 mapped_size = mapped.upper() - mapped.lower();
-            SynchronizeMemory(address_space[page], mapped.lower(), mapped_size, false, false);
+void BufferCache::QueueDmaRevocation(VAddr addr, u64 size) {
+    if (!EmulatorSettings.tlou_dynamic_srt || !size || addr>=Tlou2Dma::GuestLimit) return;
+    const u64 end=addr+std::min(size,Tlou2Dma::GuestLimit-addr);
+    const u64 first=addr>>block_shift, last=(end-1)>>block_shift;
+    std::scoped_lock lock(dma_revoke_mutex);
+    dma_revoked.Add(first,last-first+1);
+}
+
+void BufferCache::ApplyDmaRevocations() {
+    if (!EmulatorSettings.tlou_dynamic_srt) return;
+    std::vector<Tlou2Dma::Range> pending;
+    {
+        std::scoped_lock lock(dma_revoke_mutex);
+        dma_revoked.ForEach([&](u64 first,u64 end) {pending.push_back({first,end});});
+        dma_revoked.Clear();
+    }
+    for (const auto& range:pending) {
+        resident_ranges.ForEachInRange(range.begin,range.end,[&](const Backing& backing) {
+            const u64 first=std::max(range.begin,backing.start),end=std::min(range.end,backing.end);
+            if (first<end)
+                runtime.FillBuffer(bda_pagetable_buffer.get(),first*sizeof(vk::DeviceAddress),
+                                   (end-first)*sizeof(vk::DeviceAddress),0);
         });
+    }
+}
+
+void BufferCache::PublishDmaRange(const Buffer* arena,u64 first,u64 last) {
+    const u64 count=last-first+1;
+    const auto staging=staging_pool.Request(count*sizeof(vk::DeviceAddress),MemoryType::HostUncached);
+    auto* out=reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
+    for (u64 block=first;block<=last;++block) {
+        const VAddr addr=block<<block_shift;
+        *out++=rasterizer.IsMapped(addr,block_size) &&
+               memory->ClampRangeSize(addr,block_size)==block_size
+                  ? arena->BufferDeviceAddress()+arena->Offset(addr) : 0;
+    }
+    staging.Flush();
+    const vk::BufferCopy copy{staging.offset,first*sizeof(vk::DeviceAddress),count*sizeof(vk::DeviceAddress)};
+    runtime.CopyBuffer(staging.buffer,bda_pagetable_buffer.get(),std::span{&copy,1});
+}
+
+void BufferCache::SynchronizeDmaBuffers() {
+    // A resident interval can cross arenas or exceed a u32 upload.
+    for (const auto& range : resident_ranges) {
+        const VAddr end=range.end<<block_shift;
+        for (VAddr addr=range.start<<block_shift;addr<end;) {
+            const auto limit=Tlou2Dma::FaultChunkEnd(addr,end,arena_page_size);
+            if (IsRegionCpuModified(addr,limit-addr)) {
+                rasterizer.ForEachMappedRangeInRange(addr,limit-addr,[&](const auto& mapped) {
+                    SynchronizeMemory(address_space[addr>>arena_page_bits],mapped.lower(),
+                                      static_cast<u32>(mapped.upper()-mapped.lower()),false,false);
+                });
+            }
+            addr=limit;
+        }
     }
 }
 
@@ -817,6 +862,16 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     base_page = last_page;
     for (u32 page = 0; page < (last_size >> arena_page_bits); ++page) {
         address_space[base_page + page] = new_arena;
+    }
+    if (EmulatorSettings.tlou_dynamic_srt) {
+        resident_ranges.ForEachInRange(base_block,end_block,[&](const Backing& backing) {
+            const u64 end=std::min(end_block,backing.end);
+            for (u64 first=std::max(base_block,backing.start);first<end;) {
+                const u64 next=std::min<u64>(end,first+((16ull<<20)>>block_shift));
+                PublishDmaRange(new_arena,first,next-1);
+                first=next;
+            }
+        });
     }
     return new_arena;
 }
@@ -874,7 +929,10 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         memory_offset += bind.size;
 
         for (u32 block = 0; block < bind.size; block += block_size) {
-            *(bda_addrs++) = arena->BufferDeviceAddress() + bind.resourceOffset + block;
+            const VAddr addr=arena->cpu_addr+bind.resourceOffset+block;
+            const bool mapped=!EmulatorSettings.tlou_dynamic_srt ||
+                (rasterizer.IsMapped(addr,block_size) && memory->ClampRangeSize(addr,block_size)==block_size);
+            *(bda_addrs++) = mapped ? arena->BufferDeviceAddress()+bind.resourceOffset+block : 0;
         }
         const u64 copy_size = (backing.end - backing.start) * sizeof(vk::DeviceAddress);
         copies.emplace_back(offset, backing.start * sizeof(vk::DeviceAddress), copy_size);

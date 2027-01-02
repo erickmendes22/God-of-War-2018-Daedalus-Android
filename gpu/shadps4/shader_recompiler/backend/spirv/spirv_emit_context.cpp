@@ -1244,19 +1244,36 @@ Id EmitContext::DefineGetBdaPointer() {
     Name(func, "get_bda_pointer");
     AddLabel();
 
+    const auto invalid_label{OpLabel()};
+    const auto valid_label{OpLabel()};
+    const auto final_label{OpLabel()};
     const auto fault_label{OpLabel()};
     const auto available_label{OpLabel()};
     const auto merge_label{OpLabel()};
-
-    // Get page BDA
-    // Guest resource pointers carry flags above the 40-bit guest VA.
-    const auto va{OpBitwiseAnd(U64, address, Constant(U64, u64{0xffffffffffULL}))};
-    const auto page{OpShiftRightLogical(U64, va, caching_pagebits)};
+    const auto in_range=OpULessThan(U1[1],address,Constant(U64,u64{1}<<40));
+    const auto nonzero=OpINotEqual(U1[1],address,u64_zero_value);
+    const auto aligned=OpIEqual(U1[1],OpBitwiseAnd(U64,address,Constant(U64,u64{3})),
+                                u64_zero_value);
+    const auto valid=OpLogicalAnd(U1[1],in_range,OpLogicalAnd(U1[1],nonzero,aligned));
+    OpSelectionMerge(final_label,spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(valid,valid_label,invalid_label);
+    AddLabel(invalid_label);
+    OpBranch(final_label);
+    AddLabel(valid_label);
+    // Validate before indexing, never alias an address outside the guest aperture.
+    const auto page{OpShiftRightLogical(U64, address, caching_pagebits)};
     const auto page32{OpUConvert(U32[1], page)};
     const auto& bda_buffer{buffers[bda_pagetable_index]};
     const auto [bda_buffer_id, bda_pointer_type] = bda_buffer.Alias(PointerType::U64);
-    const auto bda_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value, page32)};
-    const auto bda{OpLoad(U64, bda_ptr)};
+    // Only the table's address is bound (8 bytes). A7xx's storage descriptor
+    // range is 128 MiB, but a 16 KiB page table may be 512 MiB.
+    const auto table_header=OpAccessChain(bda_pointer_type,bda_buffer_id,u32_zero_value,u32_zero_value);
+    const auto table_base=OpLoad(U64,table_header);
+    const auto entry_offset=OpShiftLeftLogical(U64,page,ConstU32(3U));
+    const auto entry_address=OpIAdd(U64,table_base,entry_offset);
+    const auto entry_pointer=OpConvertUToPtr(
+        TypePointer(spv::StorageClass::PhysicalStorageBuffer,U64),entry_address);
+    const auto bda=OpLoad(U64,entry_pointer,spv::MemoryAccessMask::Aligned,8u);
 
     // Check if page is GPU cached
     const auto is_fault{OpIEqual(U1[1], bda, u64_zero_value)};
@@ -1289,27 +1306,36 @@ Id EmitContext::DefineGetBdaPointer() {
     // Merge
     AddLabel(merge_label);
     const auto result{OpPhi(U64, addr, available_label, fallback_result, fault_label)};
-    OpReturnValue(result);
+    OpBranch(final_label);
+    AddLabel(final_label);
+    const auto checked=OpPhi(U64,result,merge_label,u64_zero_value,invalid_label);
+    OpReturnValue(checked);
     OpFunctionEnd();
     return func;
 }
 
 Id EmitContext::DefineReadConst(bool dynamic) {
     const auto func_type{!dynamic ? TypeFunction(U32[1], U32[2], U32[1], U32[1])
-                                  : TypeFunction(U32[1], U32[2], U32[1])};
+                                  : TypeFunction(U32[1], U32[2], U32[1], U1[1])};
     const auto func{OpFunction(U32[1], spv::FunctionControlMask::MaskNone, func_type)};
     const auto base{OpFunctionParameter(U32[2])};
     const auto offset{OpFunctionParameter(U32[1])};
     const auto flatbuf_offset{!dynamic ? OpFunctionParameter(U32[1]) : Id{}};
+    const auto absolute{dynamic ? OpFunctionParameter(U1[1]) : false_value};
     Name(func, dynamic ? "read_const_dynamic" : "read_const");
     AddLabel();
 
     const auto base_lo{OpUConvert(U64, OpCompositeExtract(U32[1], base, 0))};
-    const auto base_hi{OpUConvert(U64, OpCompositeExtract(U32[1], base, 1))};
+    const auto high=OpCompositeExtract(U32[1],base,1);
+    const auto base_hi=OpUConvert(U64,OpSelect(U32[1],absolute,high,
+                                               OpBitwiseAnd(U32[1],high,ConstU32(0xffffu))));
     const auto base_shift{OpShiftLeftLogical(U64, base_hi, ConstU32(32U))};
     const auto base_addr{OpBitwiseOr(U64, base_lo, base_shift)};
-    const auto offset_bytes{OpShiftLeftLogical(U32[1], offset, ConstU32(2U))};
-    const auto addr{OpIAdd(U64, base_addr, OpUConvert(U64, offset_bytes))};
+    const auto offset_bytes=OpShiftLeftLogical(U64,OpUConvert(U64,offset),ConstU32(2U));
+    const auto sum=OpIAdd(U64,base_addr,offset_bytes);
+    const auto valid_base=OpULessThan(U1[1],base_addr,Constant(U64,u64{1}<<40));
+    const auto no_wrap=OpUGreaterThanEqual(U1[1],sum,base_addr);
+    const auto addr=OpSelect(U64,OpLogicalAnd(U1[1],valid_base,no_wrap),sum,u64_zero_value);
 
     const auto result = EmitDwordMemoryRead(addr, [&]() {
         if (dynamic) {

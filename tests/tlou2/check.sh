@@ -84,3 +84,7 @@ python3 srt_capture.py
 python3 srt_arithmetic.py
 python3 image_range.py
 python3 table_budget.py
+
+c++ -std=c++20 -O2 -I"$src/gpu/shadps4" dma_faults.cpp -o "$temp/dma_faults"
+"$temp/dma_faults"
+python3 dma_address.py

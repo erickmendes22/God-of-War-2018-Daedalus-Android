@@ -40,9 +40,9 @@ namespace Serialization {
 static u32 GowShaderVersion() {
     return (EmulatorSettings.gow_image_tables ? 200u + 4u * EmulatorSettings.gow_compute_tables : 196u) +
            1024u * Shader::Tlou2::graphics_tables + 64u * u32(EmulatorSettings.tlou_storage_tables) + u32(EmulatorSettings.IsDirectMemoryAccessEnabled()) +
-           2u * u32(Shader::gow_r64_image_atomics);
+           2u * u32(Shader::gow_r64_image_atomics) + 512u * u32(EmulatorSettings.tlou_dynamic_srt);
 }
-static constexpr u32 ShaderMetaVersion = 61u; // TLOU2 mixed per-vertex interpolation
+static constexpr u32 ShaderMetaVersion = 63u; // TLOU2 mixed per-vertex interpolation
 static constexpr u32 PipelineKeyVersion = 14u; // gow3: Info layout (ImageResource::needs_native)
 } // namespace Serialization
 

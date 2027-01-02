@@ -2575,6 +2575,20 @@ void Rasterizer::JoinBindHelper(void* context) {
     }
 }
 
+void Rasterizer::DmaMemoryBarrier() {
+    // Physical loads bypass descriptor range tracking, including sparse aliases.
+    runtime.FlushBarriers();
+    scheduler.EndRendering();
+    scheduler.Record([](vk::CommandBuffer cmd) {
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask=vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask=vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask=vk::AccessFlagBits2::eMemoryRead|vk::AccessFlagBits2::eMemoryWrite};
+        cmd.pipelineBarrier2({.memoryBarrierCount=1,.pMemoryBarriers=&barrier});
+    });
+}
+
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
     probe17.Poll(scheduler);
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
@@ -2592,6 +2606,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             return false;
         }
     }
+    if (EmulatorSettings.tlou_dynamic_srt) buffer_cache.ApplyDmaRevocations();
     size_t total_descriptors = 0;
     u32 total_buffers = 0;
     for (const auto* stage : pipeline->GetStages()) {
@@ -2743,6 +2758,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
 
     if (uses_dma) {
         buffer_cache.SynchronizeDmaBuffers();
+        if (EmulatorSettings.tlou_dynamic_srt) {
+            DmaMemoryBarrier();
+            dma_binding_active=true;
+        }
         fault_process_pending = true;
     }
 
@@ -3060,6 +3079,10 @@ void Rasterizer::ResetBindings(bool is_compute) {
     }
     bound_images.clear();
     bound_buffers.clear();
+    if (dma_binding_active) {
+        DmaMemoryBarrier();
+        dma_binding_active=false;
+    }
     needs_barrier = false;
 }
 
@@ -3376,7 +3399,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
             } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
                 const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
-                buffer_infos.emplace_back(bda_buffer->Handle(), 0, bda_buffer->SizeBytes());
+                auto& stream=buffer_cache.GetStreamBuffer();
+                const u64 address=bda_buffer->BufferDeviceAddress();
+                const u64 offset=stream.Copy(&address,sizeof(address),alignment);
+                buffer_infos.emplace_back(stream.Handle(),offset,sizeof(address));
             } else if (desc.buffer_type == Shader::BufferType::FaultBuffer) {
                 const auto* fault_buffer = buffer_cache.GetFaultBuffer();
                 buffer_infos.emplace_back(fault_buffer->Handle(), 0, fault_buffer->SizeBytes());
@@ -4600,6 +4626,7 @@ void Rasterizer::MapMemory(VAddr addr, u64 size) {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
     }
+    buffer_cache.QueueDmaRevocation(addr,size);
 }
 
 void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
@@ -4614,6 +4641,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
     }
+    buffer_cache.QueueDmaRevocation(addr,size);
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) {

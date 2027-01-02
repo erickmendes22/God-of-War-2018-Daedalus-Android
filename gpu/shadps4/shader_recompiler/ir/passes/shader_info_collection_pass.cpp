@@ -193,14 +193,17 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
     info.live_srt_unresolved = unresolved_immediate + unresolved_dynamic;
+    const bool allow_dma = EmulatorSettings.IsDirectMemoryAccessEnabled() ||
+        (Tlou2::Enabled() && EmulatorSettings.tlou_dynamic_srt &&
+         info.buffers.size()+2 <= NUM_BUFFERS);
     if (Tlou2::Enabled() && (unresolved_immediate || unresolved_dynamic)) {
         std::fprintf(stderr,
             "TLOU2 live SRT hash=%016llx immediate=%u dynamic=%u dma=%d\n",
             static_cast<unsigned long long>(info.pgm_hash), unresolved_immediate,
-            unresolved_dynamic, int(EmulatorSettings.IsDirectMemoryAccessEnabled()));
+            unresolved_dynamic, int(allow_dma));
     }
 
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
+    if (!allow_dma) {
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
     }
@@ -209,7 +212,7 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         info.buffers.push_back({
             .used_types = IR::Type::U64,
             .buffer_type = BufferType::BdaPagetable,
-            .is_written = true,
+            .is_written = false,
         });
         info.buffers.push_back({
             .used_types = IR::Type::U32,

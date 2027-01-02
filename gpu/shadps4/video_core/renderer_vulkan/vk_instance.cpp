@@ -499,6 +499,15 @@ bool Instance::CreateDevice() {
     EmulatorSettings.gow_dma = EmulatorSettingsImpl::Flag("GOW3_DIRECT_MEMORY_ACCESS", false) &&
         features.shaderInt64 && vk12_features.bufferDeviceAddress &&
         features.vertexPipelineStoresAndAtomics && features.fragmentStoresAndAtomics;
+    // Only unresolved TLOU2 shaders use the physical-address path, not SYSMEM.
+    EmulatorSettings.tlou_dynamic_srt = Shader::Tlou2::Enabled() &&
+        features.shaderInt64 && vk12_features.bufferDeviceAddress &&
+        features.vertexPipelineStoresAndAtomics && features.fragmentStoresAndAtomics &&
+        features.sparseBinding && features.sparseResidencyBuffer && features.sparseResidencyAliased &&
+        lim.maxStorageBufferRange >= (8u << 20) &&
+        lim.maxPerStageDescriptorStorageBuffers >= 64 && lim.maxDescriptorSetStorageBuffers >= 64;
+    std::fprintf(stderr, "TLOU2 selective dynamic SRT=%d storageRange=%u\n",
+                 int(EmulatorSettings.tlou_dynamic_srt), lim.maxStorageBufferRange);
     std::fprintf(stderr, "GOW2018 GPU: dynamic constants=%d BDA=%d int64=%d vertex stores=%d fragment stores=%d R64 atomics=%d\n",
                  int(EmulatorSettings.gow_dma), int(vk12_features.bufferDeviceAddress),
                  int(features.shaderInt64), int(features.vertexPipelineStoresAndAtomics),
@@ -556,6 +565,7 @@ bool Instance::CreateDevice() {
                 .shaderInt16 = features.shaderInt16,
                 .sparseBinding = features.sparseBinding,
                 .sparseResidencyBuffer = features.sparseResidencyBuffer,
+                .sparseResidencyAliased = EmulatorSettings.tlou_dynamic_srt,
             },
         },
         vk::PhysicalDeviceVulkan11Features{

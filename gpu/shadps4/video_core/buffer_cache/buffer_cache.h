@@ -86,6 +86,8 @@ public:
 
     /// Invalidates any buffer in the logical page range.
     void MapMemory(VAddr device_addr, u64 size);
+    void QueueDmaRevocation(VAddr addr, u64 size);
+    void ApplyDmaRevocations();
     void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false,
                           bool fault = false);
 
@@ -156,6 +158,7 @@ private:
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
+    void PublishDmaRange(const Buffer* arena, u64 first_block, u64 last_block);
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
 
@@ -196,6 +199,8 @@ private:
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;
+    std::mutex dma_revoke_mutex;
+    RangeSet dma_revoked;
 
     std::array<const Buffer*, MAX_ARENA_PAGES> address_space{};
     u64 arena_page_bits{MAX_ARENA_PAGE_BITS};

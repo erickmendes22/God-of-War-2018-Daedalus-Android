@@ -78,7 +78,7 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
         const Id index=ctx.OpIAdd(ctx.U32[1],ctx.ConstU32(table->slot),safe);
         return ctx.OpSelect(ctx.U32[1],valid,ctx.EmitFlatbufferLoad(index),ctx.u32_zero_value);
     }
-    if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
+    if (!ctx.info.uses_dma) {
         // Computed ADDR64 has no CPU flat-buffer slot. Keep it counted as
         // unresolved and do not use unrelated user-data as a matrix/scalar.
         const auto* base=inst->Arg(0).TryInst();
@@ -87,7 +87,10 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
         return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
     }
     if (flatbuf_off_dw == 0) {
-        return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_dynamic, addr, offset);
+        const auto* base=inst->Arg(0).TryInst();
+        const bool absolute=base && base->GetOpcode()==IR::Opcode::UnpackUint2x32;
+        return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_dynamic, addr, offset,
+                                  absolute ? ctx.true_value : ctx.false_value);
     } else {
         return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
     }
