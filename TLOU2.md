@@ -197,3 +197,22 @@ GCN programs are not in the available captures: these are synthetic
 regressions, not a claim of 82 successful shader replays. No intermediate APK.
 The existing published R45 driver archive remains selected until a replacement
 is built and verified. The recovered source and patches are checked in.
+
+## R57 comparative SRT and interpolation source checkpoint (not an APK)
+
+Use full 64-bit instruction flags end to end; the former u32 IR constructor
+silently truncated BufferInstInfo.pc and flatbuf_off_dw. The raw SRT pass now
+preserves literal/flat-slot distinctions (including zero), correlated address
+pairs selected by PHI or Select, and proven bounds. Resource allocation is
+transactional; mismatched control flow, invalid alignment, sparse table
+interior and handle-budget exhaustion cannot partially allocate descriptors.
+Mixed flat/smooth fragment interpolation retains the existing smooth primary
+and auxiliary qualifier in the TLOU2 profile, as in the Linux reference.
+Shader metadata version 57.
+
+The same host-built GPU IR fixture ran the published R56 pass and the current
+pass: seven bounded reads that R56 failed to lower now lower, while four
+invalid plans stay rejected. Full original and TLOU2 GPU IR suites passed,
+including 64-bit flag preservation, interpolation, fog, HTile, HDR and
+layered-light fixtures. These are synthetic tests, not replays of the 82
+unavailable original shader programs. No APK was generated.

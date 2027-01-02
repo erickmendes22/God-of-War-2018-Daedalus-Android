@@ -878,6 +878,125 @@ int main(int argc, char**) {
             }
         }
     }
+    // Actual IR constructor: the previous u32 argument discarded BufferInstInfo
+    // PC and flatbuf offset, despite the stored flag field being 64 bits.
+    {
+        Common::ObjectPool<Inst> pool(16);
+        Block entry(pool);
+        IREmitter ir(entry);
+        IR::BufferInstInfo metadata{};
+        metadata.pc.Assign(0x4321);metadata.flatbuf_off_dw.Assign(0xabcd);
+        metadata.sharp_source.Assign(1);
+        auto read=ir.ReadConstBuffer(ir.Imm32(1),ir.Imm32(2),metadata);
+        const auto restored=read.Inst()->Flags<IR::BufferInstInfo>();
+        assert(restored.pc.Value()==0x4321 && restored.flatbuf_off_dw.Value()==0xabcd &&
+               restored.sharp_source.Value());
+        auto& copy=*entry.PrependNewInst(entry.end(),*read.Inst());
+        assert(copy.Flags<IR::BufferInstInfo>().raw==restored.raw);
+        // R56's constructor received only the low 32 bits.
+        assert((u64(u32(metadata.raw))>>32)==0 && (restored.raw>>32)!=0);
+    }
+    // Linux mixed varying correction: constant W must not change smooth XY.
+    for (auto kind:{Qualifier::Smooth,Qualifier::NoPerspective}) {
+        for (auto aux:{Qualifier::None,Qualifier::Centroid,Qualifier::Sample}) {
+            Info::Interpolation a{kind,aux};
+            a.MarkFlatComponent(active);
+            assert(a.primary==(active?kind:Qualifier::Flat));
+            assert(a.auxiliary==aux);
+            Info::Interpolation b{};
+            b.MarkFlatComponent(active);
+            assert(b.primary==Qualifier::Flat);
+            b={kind,aux};
+            assert(b.primary==kind && b.auxiliary==aux);
+        }
+    }
+    // GPU-side raw SRT choices: literal/hybrid addresses, correlated
+    // select/PHI, reversed predecessor order, transactional budget, and
+    // flattened ReadConstBuffer words. No global DMA is needed.
+    for (unsigned mode=0;mode<10;++mode) {
+        Common::ObjectPool<Inst> pool(256);
+        Info info{};
+        Block entry(pool),left(pool),right(pool),join(pool);
+        Program program(info);
+        program.blocks={&entry,&left,&right,&join};
+        program.post_order_blocks={&join,&left,&right,&entry};
+        std::array<u32,16> ud{0x1000,0x12,0x2000,0x34};
+        info.user_data=ud;
+        info.flattened_ud_buf.assign(ud.begin(),ud.end());
+        info.flattened_ud_buf.resize(32);
+        info.flattened_ud_buf[20]=0x4000;
+        info.flattened_ud_buf[21]=0x56;
+        IREmitter ei(entry),ir(join);
+        auto lo=ei.GetUserData(ScalarReg::S0),hi=ei.GetUserData(ScalarReg::S1);
+        auto lo2=ei.GetUserData(ScalarReg::S2),hi2=ei.GetUserData(ScalarReg::S3);
+        const auto cond=ei.IEqual(lo,ei.Imm32(0));
+        const auto other=ei.IEqual(lo2,ei.Imm32(0));
+        Value a=lo,b=hi;
+        if (mode==0 || mode==6 || mode==7) {
+            a=ir.Imm32(mode==7?0x1001u:0x1000u); b=ir.Imm32(0x12u);
+        } else if (mode==1) b=ir.Imm32(0x12u);
+        else if (mode==2 || mode==4 || mode==5) {
+            a=ir.Select(cond,lo,lo2);b=ir.Select(mode==4?other:cond,hi,hi2);
+        } else if (mode==3) {
+            auto& x=*join.PrependNewInst(join.begin(),Opcode::Phi);
+            x.SetFlags(Type::U32);x.AddPhiOperand(&left,lo);x.AddPhiOperand(&right,lo2);
+            auto& y=*join.PrependNewInst(join.begin(),Opcode::Phi);
+            y.SetFlags(Type::U32);y.AddPhiOperand(&right,hi2);y.AddPhiOperand(&left,hi);
+            a=Value{&x};b=Value{&y};
+        } else if (mode==8 || mode==9) {
+            IR::BufferInstInfo fa{},fb{};
+            fa.flatbuf_off_dw.Assign(20);fb.flatbuf_off_dw.Assign(21);
+            a=ir.ReadConstBuffer(ir.Imm32(0),ir.Imm32(0),fa);
+            b=ir.ReadConstBuffer(ir.Imm32(0),ir.Imm32(1),fb);
+            if (mode==9) info.scalar_tables.push_back({19,0,3,1});
+        }
+        if(mode==5) info.buffers.resize(NUM_BUFFERS-5);
+        const auto initial=info.buffers.size();
+        auto idx=ir.BitwiseAnd(lo,ir.Imm32(7));
+        auto ptr=ir.CompositeConstruct(U32{a},U32{b});
+        auto read=ir.ReadConst(ptr,idx);
+        auto use=ir.IAdd(read,ir.Imm32(1));
+#ifdef TLOU2_BASELINE_R56
+        assert(!RawR56::RawSrtDescriptor(*read.Inst(),info));
+#endif
+        if (mode==6) {
+            auto second=ir.ReadConst(ir.CompositeConstruct(ir.Imm32(0x2000u),ir.Imm32(0x12u)),idx);
+            (void)ir.IAdd(second,ir.Imm32(1));
+        }
+        const bool valid=mode==0 || mode==1 || mode==2 || mode==3 || mode==6 || mode==8;
+        const auto n=Tlou2::LowerRawSrtReads(program);
+        if (n!=(active && valid?(mode==6?2u:1u):0u))
+            std::fprintf(stderr,"raw SRT mode=%u active=%d lowered=%u expected=%u\n",mode,active,n,active&&valid?(mode==6?2u:1u):0u);
+        assert(n==(active && valid?(mode==6?2u:1u):0u));
+        if (active && valid) {
+            const unsigned expected=(mode==2||mode==3||mode==6)?2:1;
+            assert(info.buffers.size()==initial+expected);
+            assert(info.buffers[0].GetSharp(info).base_address==
+                (mode==8?0x5600004000ull:0x1200001000ull));
+            assert(info.buffers[0].GetSharp(info).GetSize()==32);
+            if (expected==2) assert(info.buffers[1].GetSharp(info).base_address==
+                (mode==6?0x1200002000ull:0x3400002000ull));
+            assert(Tlou2::CountLiveRawSrtReads(program)==0);
+            if (mode==2 || mode==3) {
+                const auto* sel=use.Inst()->Arg(0).Inst();
+                assert(sel->GetOpcode()==Opcode::SelectU32);
+                for (unsigned side=0;side<2;++side) {
+                    const auto* load=sel->Arg(side+1).Inst();
+                    assert(load->GetOpcode()==Opcode::ReadConstBuffer);
+                    assert(load->Arg(0).U32()==side && load->Arg(1)==idx);
+                }
+                if (mode==2) assert(sel->Arg(0)==cond);
+                else {
+                    const auto* selector=sel->Arg(0).Inst()->Arg(0).Inst();
+                    assert(selector->GetOpcode()==Opcode::Phi);
+                    assert(selector->PhiBlock(0)==&left && selector->PhiBlock(1)==&right);
+                }
+            }
+        } else assert(info.buffers.size()==initial);
+    }
+#ifdef TLOU2_BASELINE_R56
+    if (active) std::puts("R56 vs R57: 7 bounded raw SRT reads formerly unlowerable now resolve; 4 invalid plans rejected");
+#endif
     assert(Tlou2::Enabled() == active);
     if (active) {TestArmOffsets();TestVertex();}
     std::array<uint32_t,17> words{};

@@ -118,6 +118,15 @@ struct Info : InfoPersistent {
     struct Interpolation {
         Qualifier primary;
         Qualifier auxiliary;
+        // Mixed flat and interpolated components share a GCN parameter.
+        // Flat components contain the same value on every vertex, so keep
+        // the interpolated qualification when any component needs it.
+        void MarkFlatComponent(bool preserve_interpolated) {
+            if (!preserve_interpolated || primary==Qualifier::None || primary==Qualifier::Flat) {
+                primary=Qualifier::Flat;
+                if (preserve_interpolated) auxiliary=Qualifier::None;
+            }
+        }
     };
 
     std::span<const u32> user_data;

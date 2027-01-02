@@ -99,11 +99,6 @@ struct BufferResource {
 
     constexpr AmdGpu::Buffer GetSharp(const auto& info) const noexcept {
         AmdGpu::Buffer buffer;
-        if (post_op == SharpFetchPostOp::RawSrtPointer &&
-            (sharp_fetch.offsets[0] >= info.FlatUserData().size() ||
-             sharp_fetch.offsets[1] >= info.FlatUserData().size())) {
-            return AmdGpu::Buffer::Null();
-        }
         if (!sharp_fetch.Fetch(info.FlatUserData(), &buffer)) {
             return AmdGpu::Buffer::Null();
         }
@@ -112,8 +107,9 @@ struct BufferResource {
             // reject rather than truncate an address outside that aperture.
             const auto flat = info.FlatUserData();
             const auto hi_slot = sharp_fetch.offsets[1];
-            if (hi_slot >= flat.size() || (flat[hi_slot] & 0xff00u) ||
-                !buffer.base_address || (buffer.base_address & 3u)) {
+            const u32 high=(sharp_fetch.load_mask & 2)
+                ? flat[hi_slot] : sharp_fetch.immediates[1];
+            if ((high & 0xff00u) || !buffer.base_address || (buffer.base_address & 3u)) {
                 return AmdGpu::Buffer::Null();
             }
         } else if (post_op == SharpFetchPostOp::BitwiseOrDw1WithImm) {

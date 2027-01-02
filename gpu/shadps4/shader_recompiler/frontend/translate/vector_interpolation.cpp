@@ -3,6 +3,7 @@
 
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/profile.h"
+#include "shader_recompiler/tlou2_gpu.h"
 
 namespace Shader::Gcn {
 
@@ -116,7 +117,7 @@ void Translator::V_INTERP_MOV_F32(const GcnInst& inst) {
         }
         SetDst(inst.dst[0], result);
     } else {
-        interp.primary = Qualifier::Flat;
+        interp.MarkFlatComponent(Tlou2::Enabled());
         SetDst(inst.dst[0], ir.GetAttribute(attrib, inst.control.vintrp.chan));
     }
 }
