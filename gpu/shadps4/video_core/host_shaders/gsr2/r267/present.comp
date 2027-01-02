@@ -1,27 +1,70 @@
-#version 450
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Two dispatches in total: render-size projection correction and display-size
+// reconstruction. The second writes both history and presentation, removing
+// the separate five-read sharpening pass.
+#version 450
 layout(local_size_x=8,local_size_y=8) in;
-// Same formatless storage contract as the packed 10-bit and FP16 fallback.
-layout(binding=0) uniform writeonly image2D destination;
-layout(binding=1) uniform sampler2D resolved;
+layout(binding=0,rgba16f) uniform writeonly image2D nextFrame;
+layout(binding=1) uniform sampler2D history;
+layout(binding=2) uniform sampler2D scene;
+layout(binding=3) uniform sampler2D depthBuffer;
+layout(binding=4) uniform sampler2D velocity;
+layout(binding=5) uniform writeonly image2D destination;
+layout(binding=6) uniform sampler2D rawScene;
 layout(push_constant,std430) uniform Params {
     vec4 sizes;
     vec4 motionJitter;
     vec4 flags;
 } p;
-vec3 readColor(ivec2 q) {
-    return texelFetch(resolved,clamp(q,ivec2(0),ivec2(p.sizes.zw)-1),0).rgb;
+vec4 Weights(float f) {
+    float a=1.-f,f2=f*f,f3=f2*f;
+    return vec4(-.5*f*a*a,1.-2.5*f2+1.5*f3,.5*f+2.*f2-1.5*f3,-.5*f2*a);
+}
+vec4 Reconstruct(vec2 q) {
+    vec2 b=floor(q),f=fract(q);vec4 wx=Weights(f.x),wy=Weights(f.y);
+    // Merge the two positive center taps into one hardware bilinear read.
+    float cx=wx.y+wx.z,cy=wy.y+wy.z;
+    vec3 x=vec3(b.x-1.,b.x+wx.z/cx,b.x+2.);
+    vec3 y=vec3(b.y-1.,b.y+wy.z/cy,b.y+2.);
+    vec3 ax=vec3(wx.x,cx,wx.w),ay=vec3(wy.x,cy,wy.w);
+    vec2 inv=1./p.sizes.xy;vec4 result=vec4(0);
+    // The four products of negative outer lobes have tiny magnitude.
+    // Fold their total into the centre to keep a constant field exact.
+    // Five bilinear reads instead of nine, with the same axial response.
+    float corner=(ax.x+ax.z)*(ay.x+ay.z);
+    result=(ax.y*ay.y+corner)*textureLod(scene,(vec2(x.y,y.y)+.5)*inv,0);
+    result+=ax.x*ay.y*textureLod(scene,(vec2(x.x,y.y)+.5)*inv,0);
+    result+=ax.z*ay.y*textureLod(scene,(vec2(x.z,y.y)+.5)*inv,0);
+    result+=ax.y*ay.x*textureLod(scene,(vec2(x.y,y.x)+.5)*inv,0);
+    result+=ax.y*ay.z*textureLod(scene,(vec2(x.y,y.z)+.5)*inv,0);
+    return result;
 }
 void main() {
     ivec2 q=ivec2(gl_GlobalInvocationID.xy);
-    if(any(greaterThanEqual(q,ivec2(p.sizes.zw)))) return;
-    vec3 c=readColor(q);
-    vec3 n=readColor(q+ivec2(0,-1)),s=readColor(q+ivec2(0,1));
-    vec3 w=readColor(q+ivec2(-1,0)),e=readColor(q+ivec2(1,0));
-    vec3 lo=min(min(n,s),min(w,e)),hi=max(max(n,s),max(w,e));
-    // Only enhance luminance for presentation. Never feed it into history.
-    float hp=dot(c-0.25*(n+s+w+e),vec3(0.25,0.5,0.25));
-    vec3 detail=clamp(vec3(hp*0.34),-0.04,0.04);
-    vec3 color=clamp(c+detail,min(c,lo),max(c,hi));
-    imageStore(destination,q,vec4(color,1.0));
+    if(any(greaterThanEqual(q,ivec2(p.sizes.zw))))return;
+    vec2 uv=(vec2(q)+.5)/p.sizes.zw;
+    vec2 pos=uv*p.sizes.xy+p.motionJitter.zw-.5;
+    vec4 c=Reconstruct(pos);
+    vec3 result=c.rgb;
+    float logZ=-32.;
+    if(p.flags.y<.5) {
+        ivec2 s=clamp(ivec2(floor(pos+.5)),ivec2(0),ivec2(p.sizes.xy)-1);
+        float z=texelFetch(depthBuffer,s,0).r;
+        bool valid=!isnan(z)&&!isinf(z)&&z>=0.&&z<=1.;
+        if(valid)logZ=log2(max(z,1e-7));
+        vec2 mv=texelFetch(velocity,s,0).xy*p.motionJitter.xy,prev=uv+mv;
+        if(p.flags.x==0.&&abs(c.a)>1e-5) {
+            bool usable=valid&&!any(isnan(mv))&&!any(isinf(mv))&&
+                all(greaterThanEqual(prev,vec2(0)))&&all(lessThan(prev,vec2(1)));
+            if(usable) {
+                vec4 old=textureLod(history,prev,0.);
+                usable=!any(isnan(old))&&!any(isinf(old))&&abs(old.a-logZ)<.16;
+                if(usable)result+=c.a*old.rgb;
+            }
+            if(!usable)result=textureLod(rawScene,(pos+.5)/p.sizes.xy,0.).rgb;
+        }
+    }
+    result=clamp(result,0.,1.);
+    imageStore(nextFrame,q,vec4(result,logZ));
+    imageStore(destination,q,vec4(result,1.));
 }

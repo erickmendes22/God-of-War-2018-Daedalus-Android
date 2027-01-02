@@ -218,7 +218,7 @@ private:
     // R267 keeps luminance-compensated history in RGBA16F; maps and
     // provisional presentation use FP32. No guest resource is cached here.
     struct Gsr267 {
-        enum Image : u32 { History0, History1, Count };
+        enum Image : u32 { History0, History1, Prefilter, Count };
         enum Pass : u32 { Update, Present, PassCount };
         std::array<VideoCore::UniqueImage,Count> image;
         std::array<vk::UniqueImageView,Count> view;

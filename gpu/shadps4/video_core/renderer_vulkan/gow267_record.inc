@@ -33,40 +33,42 @@ if (gsr267) {
     // Valid descriptors even when the uniform early return skips both fetches.
     const auto depthView=colorOnly ? sceneView270 : CachedView(*d,d->info.pixel_format,vk::ImageAspectFlagBits::eDepth);
     const auto velocityView=colorOnly ? sceneView270 : CachedView(*m,m->info.pixel_format,vk::ImageAspectFlagBits::eColor);
-    auto run=[&](u32 index,vk::ImageView dstView,vk::ImageView srcView) {
-        const std::array views{dstView,srcView,sceneView270,depthView,velocityView};
-        std::array<vk::DescriptorImageInfo,5> desc{};
-        std::array<vk::WriteDescriptorSet,5> writes{};
+    auto run=[&](u32 index,vk::ImageView dstView,vk::ImageView historyView,
+                 vk::ImageView srcView,u32 width,u32 height) {
+        const std::array views{dstView,historyView,srcView,depthView,velocityView,*storage,sceneView270};
+        std::array<vk::DescriptorImageInfo,7> desc{};
+        std::array<vk::WriteDescriptorSet,7> writes{};
         for (u32 i=0;i<views.size();++i) {
             desc[i].imageView=views[i];
             desc[i].imageLayout=general;
-            if (i) desc[i].sampler=i>=3?*r.nearest:*r.sampler;
+            if (i!=0&&i!=5) desc[i].sampler=(i==3||i==4)?*r.nearest:*r.sampler;
             writes[i]={.dstBinding=i,.descriptorCount=1,
-                .descriptorType=i?vk::DescriptorType::eCombinedImageSampler:vk::DescriptorType::eStorageImage,
+                .descriptorType=(i!=0&&i!=5)?vk::DescriptorType::eCombinedImageSampler:vk::DescriptorType::eStorageImage,
                 .pImageInfo=&desc[i]};
         }
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*r.pipe[index]);
         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,*r.layout,0,writes);
         cmd.pushConstants(*r.layout,vk::ShaderStageFlagBits::eCompute,0,sizeof(params),&params);
-        cmd.dispatch((ow+7)/8,(oh+7)/8,1);
+        cmd.dispatch((width+7)/8,(height+7)/8,1);
         memory();
     };
     Gow2018::invalidateCompute110(scheduler);
     const u32 nextHistory=1u-r.history;
-    mark109(129,"GSR2 R268 resolve");
-    run(R::Update,*r.view[nextHistory],*r.view[r.history]);
-    mark109(130,"GSR2 R268 present");
-    run(R::Present,*storage,*r.view[nextHistory]);
+    mark109(129,"GSR2 R272 prefilter");
+    run(R::Update,*r.view[R::Prefilter],*r.view[r.history],sceneView270,w,h);
+    mark109(130,"GSR2 R272 resolve");
+    run(R::Present,*r.view[nextHistory],*r.view[r.history],*r.view[R::Prefilter],ow,oh);
     r.history=nextHistory;
     r.started=true;
     static thread_local unsigned gaps271{};
     if (colorOnly) ++gaps271;
     if (frame_id<=2 || frame_id%300==0 || capture112 || (colorOnly && gaps271<=3))
-        std::fprintf(stderr,"GOW271 GSR2 mode=%s gaps=%u depth=%d motion=%d ordered=%d seq=%llu\n",
+        std::fprintf(stderr,"GOW272 GSR2 mode=%s gaps=%u depth=%d motion=%d ordered=%d seq=%llu\n",
             colorOnly ? "color" : cold ? "seed" : "adaptive",gaps271,int(d!=nullptr),
             int(m!=nullptr),int(source==flip),(unsigned long long)frame_id);
     if (frame_id<=2||frame_id%300==0||capture112)
-        std::fprintf(stderr,"GOW129 GSR2 %ux%u -> %ux%u jitter=%.4f,%.4f uv=%d reset=%u direct10=%d r268=1\n",
+        std::fprintf(stderr,"GOW129 GSR2 %ux%u -> %ux%u jitter=%.4f,%.4f uv=%d reset=%u direct10=%d r272=1\n",
             w,h,ow,oh,info.jitterOffset.x,info.jitterOffset.y,int(uv),u32(cold),int(packed112));
     return true;
 }
+

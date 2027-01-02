@@ -1,7 +1,9 @@
-#version 450
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Post-TAA source-domain projection correction. Reconstruct the current
+// observation before mixing motion-compensated residual history.
+#version 450
 layout(local_size_x=8,local_size_y=8) in;
-layout(binding=0,rgba16f) uniform writeonly image2D nextFrame;
+layout(binding=0,rgba16f) uniform writeonly image2D corrected;
 layout(binding=1) uniform sampler2D history;
 layout(binding=2) uniform sampler2D scene;
 layout(binding=3) uniform sampler2D depthBuffer;
@@ -11,64 +13,129 @@ layout(push_constant,std430) uniform Params {
     vec4 motionJitter;
     vec4 flags;
 } p;
-
-float peak(vec3 v) { return max(max(v.x,v.y),v.z); }
-float kernel(float distancePx) {
-    // Windowed reconstruction with a small negative outer lobe.
-    float x=abs(distancePx);
-    return (1.0-x)*(1.0-x*0.6666667);
+shared vec3 tile[144];
+shared vec3 horizontal[96];
+shared float kx[40],ky[40];
+vec4 Weights(float f) {
+    float a=1.-f,f2=f*f,f3=f2*f;
+    return vec4(-.5*f*a*a,1.-2.5*f2+1.5*f3,.5*f+2.*f2-1.5*f3,-.5*f2*a);
 }
-
-void main() {
-    ivec2 q=ivec2(gl_GlobalInvocationID.xy);
-    if(any(greaterThanEqual(q,ivec2(p.sizes.zw)))) return;
-    vec2 uv=(vec2(q)+0.5)/p.sizes.zw;
-    // Undo the viewport offset exactly once. History is on an unjittered grid.
-    vec2 pos=uv*p.sizes.xy+p.motionJitter.zw-0.5;
-    ivec2 center=ivec2(floor(pos+0.5));
-    ivec2 last=ivec2(p.sizes.xy)-1;
-    ivec2 s=clamp(center,ivec2(0),last);
-    vec2 f=pos-vec2(center);
-    vec3 lo=vec3(1),hi=vec3(0),sum=vec3(0);
-    float total=0.0;
-    for(int y=-1;y<=1;y++) {
-        for(int x=-1;x<=1;x++) {
-            ivec2 tap=clamp(center+ivec2(x,y),ivec2(0),last);
-            vec3 c=texelFetch(scene,tap,0).rgb;
-            float weight=kernel(float(x)-f.x)*kernel(float(y)-f.y);
-            sum+=weight*c;
-            total+=weight;
-            lo=min(lo,c);
-            hi=max(hi,c);
+// Derive the actual downprojection of the 4-tap upsampling stencil.
+// Retain the five strongest source taps; fold the small remaining
+// signed contributions into the center, preserving DC at image edges.
+void Kernel(int q,int n,int m,float jitter,out float k[5]) {
+    q=clamp(q,0,n-1);
+    for(int i=0;i<5;++i) k[i]=0.;
+    float x=(float(q)+.5-jitter)*float(m)/float(n)-.5;
+    int b=int(floor(x));vec4 w=Weights(fract(x));
+    for(int i=0;i<4;++i) {
+        int j=clamp(b+i-1,0,m-1);
+        float u=(float(j)+.5)*float(n)/float(m)+jitter-.5;
+        int a=int(floor(u));vec4 v=Weights(fract(u));
+        for(int l=0;l<4;++l) {
+            int d=clamp(a+l-1,0,n-1)-q;
+            k[abs(d)<=2?d+2:2]+=w[i]*v[l];
         }
     }
-    vec3 current=clamp(sum/total,lo,hi);
-    // No geometry this frame. Reconstruct the post-TAA display only.
-    if (p.flags.y>0.5) {
-        imageStore(nextFrame,q,vec4(current,-32.0));
-        return;
+}
+// Compose cubic downprojection with bilinear reprojection. Merge adjacent
+// positive taps, preserving the signed phase response.
+float Pair(float a,float b) {
+    float t=a+b;
+    return abs(t)>1e-6?clamp(b/t,0.,1.):0.;
+}
+void ProjectAxis(float q,float delta,out vec4 x,out vec4 k) {
+    vec4 w=Weights(fract(q));
+    float f=fract(delta),b=floor(q)+floor(delta);
+    float a=(1.-f)*w.x,c=f*w.x+(1.-f)*w.y;
+    float d=f*w.y+(1.-f)*w.z,e=f*w.z+(1.-f)*w.w,z=f*w.w;
+    // The middle three coefficients can contain a negative endpoint.
+    // Pair the positive neighbours, preserving the full signed stencil.
+    if(c>0.) {
+        x=b+vec4(-1.,Pair(c,d),2.,3.);
+        k=vec4(a,c+d,e,z);
+    } else {
+        x=b+vec4(-1.,0.,1.+Pair(d,e),3.);
+        k=vec4(a,c,d+e,z);
     }
-    float z=texelFetch(depthBuffer,s,0).r;
-    bool validDepth=!isnan(z) && !isinf(z) && z>=0.0 && z<=1.0;
-    float logZ=validDepth?log2(max(z,1e-7)):-32.0;
-    vec2 mv=texelFetch(velocity,s,0).xy*p.motionJitter.xy;
-    vec2 prev=uv+mv;
-    vec3 result=current;
-    if(!any(isnan(mv)) && !any(isinf(mv)) && p.flags.x==0.0 && validDepth && all(greaterThanEqual(prev,vec2(0))) &&
-       all(lessThan(prev,vec2(1)))) {
-        vec4 prior=textureLod(history,prev,0.0);
-        float depthTrust=1.0-smoothstep(0.035,0.16,abs(prior.a-logZ));
-        // The guest has already accumulated colour. Stabilize small residuals
-        // only, rejecting newly revealed surfaces and inconsistent reprojections.
-        float moving=smoothstep(0.10,1.75,length(mv*p.sizes.zw));
-        vec3 span=hi-lo;
-        vec3 bounded=clamp(prior.rgb,lo,hi);
-        float outside=peak(abs(prior.rgb-bounded));
-        float mismatch=peak(abs(current-prior.rgb)/(span+0.06));
-        float trust=depthTrust*(1.0-smoothstep(0.006,0.045,outside));
-        trust*=1.0-smoothstep(0.10,0.48,mismatch);
-        float weight=mix(0.68,0.14,moving)*trust;
-        result=current+weight*clamp(bounded-current,vec3(-0.045),vec3(0.045));
+}
+vec4 ProjectHistory(vec2 q,vec2 delta) {
+    vec4 x,y,kx,ky;ProjectAxis(q.x,delta.x,x,kx);ProjectAxis(q.y,delta.y,y,ky);
+    vec4 v=vec4(0);
+    // The outer*outer products are small for slow motion; preserve their
+    // DC contribution at the centre. Faster motion uses the full stencil.
+    bool fast=length(delta)>.40;
+    float corner=fast?0.:(kx.x+kx.w)*(ky.x+ky.w);
+    for(int j=0;j<4;++j)for(int i=0;i<4;++i) {
+        if(!fast&&(i==0||i==3)&&(j==0||j==3))continue;
+        float weight=ky[j]*kx[i]+((i==1&&j==1)?corner:0.);
+        v+=weight*textureLod(history,(vec2(x[i],y[j])+.5)/p.sizes.zw,0);
     }
-    imageStore(nextFrame,q,vec4(clamp(result,0.0,1.0),logZ));
+    return v;
+}
+float Peak(vec3 v){return max(max(v.x,v.y),v.z);}
+void main() {
+    uint id=gl_LocalInvocationIndex;
+    ivec2 base=ivec2(gl_WorkGroupID.xy)*8,sz=ivec2(p.sizes.xy);
+    for(uint i=id;i<144u;i+=64u) {
+        ivec2 s=base+ivec2(int(i%12u),int(i/12u))-2;
+        tile[i]=texelFetch(scene,clamp(s,ivec2(0),sz-1),0).rgb;
+    }
+    if(id<16u) {
+        float k[5];int i=int(id)%8;
+        if(id<8u) {
+            Kernel(base.x+i,sz.x,int(p.sizes.z),p.motionJitter.z,k);
+            for(int j=0;j<5;++j)kx[i*5+j]=k[j];
+        } else {
+            Kernel(base.y+i,sz.y,int(p.sizes.w),p.motionJitter.w,k);
+            for(int j=0;j<5;++j)ky[i*5+j]=k[j];
+        }
+    }
+    barrier();
+    for(uint i=id;i<96u;i+=64u) {
+        int x=int(i%8u),y=int(i/8u);vec3 c=vec3(0);
+        for(int j=0;j<5;++j)c+=kx[x*5+j]*tile[y*12+x+j];
+        horizontal[i]=c;
+    }
+    barrier();
+    ivec2 q=ivec2(gl_GlobalInvocationID.xy),l=ivec2(gl_LocalInvocationID.xy);
+    if(any(greaterThanEqual(q,sz)))return;
+    vec3 b=vec3(0);
+    for(int j=0;j<5;++j)b+=ky[l.y*5+j]*horizontal[(l.y+j)*8+l.x];
+    vec3 a=tile[(l.y+2)*12+l.x+2];
+    // A phase-dependent inverse, not unconditional unsharp masking.
+    float weight=0.,compensation=.97;
+    vec3 projected=a;
+    if(p.flags.x==0.&&p.flags.y<.5) {
+        vec2 mv=texelFetch(velocity,q,0).xy*p.motionJitter.xy;
+        float z=texelFetch(depthBuffer,q,0).r;
+        vec2 uv=(vec2(q)+.5-p.motionJitter.zw)/p.sizes.xy;
+        vec2 prev=uv+mv;
+        if(!any(isnan(mv))&&!any(isinf(mv))&&!isnan(z)&&!isinf(z)&&z>=0.&&z<=1.&&
+           all(greaterThan(prev,2./p.sizes.xy))&&all(lessThan(prev,1.-2./p.sizes.xy))) {
+            vec4 old=ProjectHistory(uv*p.sizes.zw-.5,mv*p.sizes.zw);
+            if(!any(isnan(old))&&!any(isinf(old))) {
+            float logZ=log2(max(z,1e-7));
+            float depthTrust=1.-smoothstep(.035,.16,abs(old.a-logZ));
+            projected=old.rgb;
+            // Reject disocclusion/cuts, not normal high-frequency motion.
+            vec2 displacement=mv*p.sizes.zw;
+            float speed=length(displacement);
+            vec2 phase=abs(displacement-round(displacement));
+            // A small over-relaxation is confined to useful subpixel
+            // motion, where bilinear reprojection damps unobserved modes.
+            // Never extrapolate a stationary or integer-shifted history.
+            float phaseTrust=smoothstep(.12,.30,max(phase.x,phase.y));
+            float budget=mix(.68,1.06,phaseTrust);
+            float fast=smoothstep(.38,.58,speed);
+            budget=mix(budget,.65,fast)*(1.-.75*smoothstep(1.2,3.,speed));
+            compensation+=.8*fast*(1.-kx[l.x*5+2]*ky[l.y*5+2]);
+            weight=budget*depthTrust*(1.-smoothstep(.18,.35,Peak(abs(a-projected))));
+            }
+        }
+    }
+    float gain=mix(.55,0.,clamp(weight/.90,0.,1.));
+    vec3 v=a+clamp(gain*(a-b),vec3(-.06),vec3(.06));
+    vec3 contribution=(1.-weight)*v+(compensation*weight)*clamp(a-projected,vec3(-.20),vec3(.20));
+    imageStore(corrected,q,vec4(contribution,weight));
 }

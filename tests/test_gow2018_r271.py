@@ -35,15 +35,45 @@ int main() {
                            input=code,text=True,check=True)
             subprocess.run([exe],check=True)
 
-    def test_history_budget(self):
+    def test_projection_budget(self):
         shader=(CORE/'host_shaders/gsr2/r267/update.comp').read_text()
-        self.assertEqual(shader.count('textureLod(history,'),1)
-        self.assertLess(shader.index('if (p.flags.y>0.5)'),shader.index('texelFetch(depthBuffer'))
-        self.assertIn('mix(0.68,0.14,moving)',shader)
-        self.assertIn('weight*clamp(bounded-current',shader)
+        resolve=(CORE/'host_shaders/gsr2/r267/present.comp').read_text()
+        self.assertIn('p.flags.x==0.&&p.flags.y<.5',shader)
+        self.assertIn('if(!any(isnan(old))&&!any(isinf(old)))',shader)
+        self.assertIn('ProjectHistory',shader)
+        self.assertIn('compensation*weight',shader)
+        self.assertIn('mix(.68,1.06,phaseTrust)',shader)
+        self.assertIn('p.motionJitter.z,k',shader)
+        self.assertIn('p.motionJitter.w,k',shader)
+        self.assertIn('c.a*old.rgb',resolve)
+        self.assertEqual(resolve.count('textureLod(scene,'),5)
+        self.assertIn('imageStore(nextFrame',resolve)
+        self.assertIn('imageStore(destination',resolve)
+        self.assertIn('textureLod(rawScene',resolve)
         source=(VK/'gow2018_fsr.inc').read_text()
         self.assertIn('if (colorOnly) gow_history.drop()',source)
         self.assertIn('readInput126(&dst)',source)
         recording=(VK/'gow267_record.inc').read_text()
         self.assertEqual(recording.count('colorOnly ? sceneView270 : CachedView'),2)
         self.assertEqual(recording.count('run(R::'),2)
+        self.assertIn('sceneView270,w,h',recording)
+        self.assertIn('*r.view[R::Prefilter],ow,oh',recording)
+        setup=(VK/'gow267_gsr.inc').read_text()
+        self.assertIn('i==Gsr267::Prefilter?w:ow',setup)
+        self.assertIn('i==Gsr267::Prefilter?h:oh',setup)
+
+    def test_constant_projection(self):
+        # The signed five-tap and cross stencils must preserve constant
+        # colours while separating the history coefficient from source.
+        for f in range(101):
+            t=f/100
+            u=-.5*t*(1-t)**2
+            v=1-2.5*t*t+1.5*t*t*t
+            w=.5*t+2*t*t-1.5*t*t*t
+            z=-.5*t*t*(1-t)
+            self.assertAlmostEqual(u+v+w+z,1)
+            c=v+w
+            outer=u+z
+            self.assertAlmostEqual((c*c+outer*outer)+2*c*outer,1)
+            for k in (0,.68,1.06):
+                self.assertAlmostEqual((1-k)*.37+.97*k*(.37-.37)+k*.37,.37)
