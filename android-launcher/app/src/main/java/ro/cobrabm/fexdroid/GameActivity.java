@@ -333,7 +333,7 @@ public final class GameActivity extends Activity {
         drawer.addView(body,new LinearLayout.LayoutParams(-1,0,1));
 
         mainMenu=drawerItems;
-        TextView hint=text("◇   TLOU2   /   R63",13,0xffccdfaf);
+        TextView hint=text("◇   TLOU2   /   R64",13,0xffccdfaf);
         hint.setLetterSpacing(.1f);
         hint.setPadding(dp(10),dp(2),0,dp(6));
         drawerItems.addView(hint,new LinearLayout.LayoutParams(-1,-2));

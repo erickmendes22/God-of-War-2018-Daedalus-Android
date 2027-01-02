@@ -81,9 +81,8 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     if (!ctx.info.uses_dma) {
         // Computed ADDR64 has no CPU flat-buffer slot. Keep it counted as
         // unresolved and do not use unrelated user-data as a matrix/scalar.
-        const auto* base=inst->Arg(0).TryInst();
-        if (Tlou2::Enabled() && flatbuf_off_dw==0 && base &&
-            base->GetOpcode()==IR::Opcode::UnpackUint2x32) return ctx.u32_zero_value;
+        // Offset zero is the unresolved sentinel, never a verified flat slot.
+        if (Tlou2::Enabled() && flatbuf_off_dw==0) return ctx.u32_zero_value;
         return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
     }
     if (flatbuf_off_dw == 0) {

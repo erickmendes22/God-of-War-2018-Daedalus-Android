@@ -4,6 +4,8 @@
 // Some helpers to get operand indices of instructions by name to make it a bit safer.
 // Just a start, not widely used
 
+#pragma once
+
 #include "shader_recompiler/ir/value.h"
 
 namespace Shader::IR {

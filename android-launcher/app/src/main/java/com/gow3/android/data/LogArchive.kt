@@ -196,7 +196,7 @@ internal object LogArchive {
             if (line.isNotBlank()) lastLine = line.take(220)
             when {
                 line.startsWith("TLOU2 | ") -> lastStage = line.take(100)
-                (line.startsWith("TLOU2 R63 profile=") || line.startsWith("TLOU2 R48 profile=")) -> { seen=true; lastStage="profile selected"; header.add(line.take(240)) }
+                (line.startsWith("TLOU2 R64 profile=") || line.startsWith("TLOU2 R48 profile=")) -> { seen=true; lastStage="profile selected"; header.add(line.take(240)) }
                 line.startsWith("Entering original x86-64") -> lastStage="guest entry"
                 line.startsWith("TLOU2 memory:") || line.startsWith("Imports:") ||
                     line.startsWith("Patches:") -> { seen=true; header.add(line.take(240)) }
@@ -243,7 +243,7 @@ internal object LogArchive {
                 (line.startsWith("TLOU2 bind:") || line.startsWith("TLOU2 table:") || line.startsWith("TLOU2 tables:") || line.startsWith("TLOU2 rejected:")) && samples.size < 640 -> samples.add(line.take(300))
                 line.startsWith("TLOU2 buffers") || line.startsWith("Wait profile:") || line.startsWith("GPU: deferred image") ||
                 line.startsWith("Runtime CPU command-thread sampled core residency:") ||
-                line.startsWith("Runtime/R63 ") || line.startsWith("Runtime/R62 ") || line.startsWith("TLOU2 stability:") || line.contains("<Critical>") ||
+                line.startsWith("Runtime/R64 ") || line.startsWith("Runtime/R62 ") || line.startsWith("TLOU2 stability:") || line.contains("<Critical>") ||
                 line.startsWith("Failed allocating image") ||
                 line.startsWith("TLOU2 offline") || line.startsWith("TLOU2 fiber") || line.contains("ASSERTION:") || line.contains("***  Function:") ||
                 line.startsWith("TLOU2 capture:") || line.startsWith("TLOU2 swizzle:") ||

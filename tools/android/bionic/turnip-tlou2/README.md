@@ -178,3 +178,23 @@ Rebuild using NDK r29, Meson, Mako, Ninja, bison, flex, m4 and glslangValidator:
 The output includes a validated Android ARM64 library and per-build hash
 manifest. The default TLOU2 runtime only loads the base renderer; the
 parallel slot required by older launchers contains the same current binary.
+
+## R64: GPU-computed V# reads
+
+The CPU resource tracker can only bind a fixed V# when every component is
+snapshotted or immediate. It previously converted unresolved descriptor words
+and table-indexed values into a null/fixed descriptor. Preserve the original
+GPU V# expression for read-only untyped dword operations, and lower it through
+the existing guarded physical read path. This includes scalar reads and 1–4
+dword MUBUF loads, the ordinary indexed/offset and swizzled address forms,
+stride, lane addressing and descriptor byte bounds. Invalid descriptors,
+null pointers and out-of-aperture addresses cannot generate memory requests.
+Formatted operations, writes, atomics, and dynamic T#/S# are not converted.
+The R63 Turnip binary/recipe remains unchanged; this is a renderer fix.
+
+The synthetic test evaluates the address IR produced by the actual lowering
+for 36,000 component accesses with randomized flags and boundary conditions,
+against a separate native reference. The optional local GCN inventory
+decodes supplied shader blobs with the production decoder; it does not
+publish their content and cannot prove the dynamic descriptor dependency
+or rendered output from opcode counts alone.

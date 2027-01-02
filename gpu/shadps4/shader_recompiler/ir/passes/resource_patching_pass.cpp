@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "tlou2_srt_offset.h"
+#include "tlou2_dynamic_vsharp.h"
+#include <unordered_set>
 #include "shader_recompiler/tlou2_table_limits.h"
 #include "shader_recompiler/ir/passes/tlou2_cube.h"
 #include "shader_recompiler/ir/passes/tlou2_sample_index.h"
@@ -224,6 +226,32 @@ SharpFetch<T> ConstructSharpFetch(const SharpReference& sharp) {
         }
     }
     return sharp_fetch;
+}
+
+// A table-indexed scalar or a GPU-only source cannot be represented by a
+// fixed CPU V# binding. Preserve the original handle, not the peeled source.
+static bool TryDynamicVsharp(const ResourceDiscovery& resource, Info& info) {
+    if (!Tlou2::Enabled() || !EmulatorSettings.tlou_dynamic_srt) return false;
+    auto& inst=*resource.user;
+    if (!inst.HasUses() || IsBufferStore(inst)) return false;
+    const auto& sharp=resource.sharps[0];
+    if (sharp.num_dwords!=4) return false;
+    bool dynamic=false;
+    for (unsigned i=0;i<4;++i) {
+        const auto word=sharp.dwords[i];
+        if (word.IsImmediate()) continue;
+        const auto* source=word.TryInst();
+        if (!source) {dynamic=true;continue;}
+        const auto slot=SharpLocationFromSource(source);
+        if (slot==UNKNOWN_LOCATION || slot>=info.FlatUserData().size() ||
+            info.FindScalarTable(slot)) dynamic=true;
+    }
+    if (!dynamic) return false;
+    IR::IREmitter ir{*inst.GetParent(),IR::Block::InstructionList::s_iterator_to(inst)};
+    const auto value=Tlou2::DynamicVsharpRead(ir,inst);
+    if (value.IsEmpty()) return false;
+    inst.ReplaceUsesWith(value);
+    return true;
 }
 
 void PatchBufferSharp(const ResourceDiscovery& resource, Info& info, Descriptors& descriptors,
@@ -1244,19 +1272,26 @@ void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& resou
     }
     size_t table_index = 0;
     Descriptors descriptors{info};
+    std::unordered_set<IR::Inst*> dynamic_vsharps;
     for (const auto& usage : resources) {
         IR::Inst& inst = *usage.user;
         if (IsBufferInstruction(inst)) {
-            PatchBufferSharp(usage, info, descriptors, profile);
+            if (TryDynamicVsharp(usage,info)) dynamic_vsharps.insert(&inst);
+            else PatchBufferSharp(usage, info, descriptors, profile);
         } else if (IsImageInstruction(inst)) {
             PatchImageSharp(tables.empty() ? TableMatch{} : tables[table_index++],
                             usage, info, descriptors, profile);
         }
     }
 
+    if (!dynamic_vsharps.empty())
+        std::fprintf(stderr,"TLOU2 dynamic V# hash=%016llx reads=%zu\n",
+                     static_cast<unsigned long long>(info.pgm_hash),dynamic_vsharps.size());
+
     // Pass 2: Patch instruction args
     for (const auto& usage : resources) {
         IR::Inst& inst = *usage.user;
+        if (dynamic_vsharps.contains(&inst)) continue;
         if (IsBufferInstruction(inst)) {
             PatchBufferArgs(inst, info);
         } else if (IsImageInstruction(inst)) {

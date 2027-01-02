@@ -1333,7 +1333,8 @@ Id EmitContext::DefineReadConst(bool dynamic) {
     const auto base_addr{OpBitwiseOr(U64, base_lo, base_shift)};
     const auto offset_bytes=OpShiftLeftLogical(U64,OpUConvert(U64,offset),ConstU32(2U));
     const auto sum=OpIAdd(U64,base_addr,offset_bytes);
-    const auto valid_base=OpULessThan(U1[1],base_addr,Constant(U64,u64{1}<<40));
+    const auto valid_base=OpLogicalAnd(U1[1],OpINotEqual(U1[1],base_addr,u64_zero_value),
+        OpULessThan(U1[1],base_addr,Constant(U64,u64{1}<<40)));
     const auto no_wrap=OpUGreaterThanEqual(U1[1],sum,base_addr);
     const auto addr=OpSelect(U64,OpLogicalAnd(U1[1],valid_base,no_wrap),sum,u64_zero_value);
 
