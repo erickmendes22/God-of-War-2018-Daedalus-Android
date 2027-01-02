@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "tlou2_color_owner.h"
 #include <boost/container/small_vector.hpp>
 
 #include "common/recursive_lock.h"
@@ -418,6 +419,7 @@ private:
     /// Entries replacing pinned cache slots during one BindTextures call.
     boost::container::static_vector<ImageDescCacheEntry, 1024> image_desc_overflow;
     boost::container::static_vector<VideoCore::TextureCache::ImageDesc, 2048> image_desc_storage;
+    TlouColor::Owner tlou_color_owner{};
     u64 bind_epoch = 0;
     // gow3: render/depth target lookups memoized by their raw register bytes while image
     // registrations are unchanged (the descriptions depend only on those registers).

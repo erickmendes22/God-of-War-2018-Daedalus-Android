@@ -244,6 +244,16 @@ Probe17 probe17;
 
 static void CaptureReplayShader(u64 hash,VAddr addr);
 static bool NeedsSrtReplay(const Shader::Info& stage) {
+    // Include the packed history producer and its readers even with fully
+    // resolved SRTs. Only used during an explicit local frame capture.
+    switch (stage.pgm_hash) {
+    case 0xc6a6b098332b91c6ULL:
+    case 0x6b4ee5889dba1f93ULL:
+    case 0xcfd62608a35b31f5ULL:
+    case 0xf5d89ee0be78628fULL:
+    case 0x3f6b021a3f752562ULL:
+    case 0xd405dc96ULL: return true;
+    }
     if (stage.live_srt_unresolved) return true;
     const auto missing=[](const auto& fetch) {
         for (unsigned i=0;i<fetch.N;++i)
@@ -3164,6 +3174,13 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
                 if (!n || dst.GetStride()!=4*n) continue;
                 bytes = 4*n*std::min<u64>({u64(regs.dim_x)*64,u64(ud[4+words]),u64(dst.num_records)});
                 if (!bytes) continue;
+                // The HTile tracker ignores CMASK. Preserve a full zero fill
+                // as a pending color clear and still execute the guest dispatch.
+                if (TlouColor::CompleteColorClear(bytes, dst.GetSize(), n, ud.data()+4) &&
+                    texture_cache.CmaskWord(address).has_value()) {
+                    texture_cache.ClearMeta(address);
+                    continue;
+                }
                 depth_fill = true;
                 expanded = true;
                 for (u32 j=0;j<n;++j) {
@@ -3840,6 +3857,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
                 }
             }
+            if (is_storage && Shader::Tlou2::Enabled())
+                tlou_color_owner.Storage(image.image_uid, stage.pgm_hash);
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
             if (FrameCapture::Active()) {
@@ -4223,7 +4242,24 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto mip = image_view.info.range.base.level;
 
         const auto& col_buf = regs.color_buffers[cb];
-        const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
+        bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
+        if (Shader::Tlou2::Enabled() && tlou_color_owner.pending &&
+            image->image_uid == tlou_color_owner.uid) {
+            const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            const bool decals = cb == 0 && !slice && !mip && (key.mrt_mask & 7) == 7 &&
+                desc.view_info.format == vk::Format::eR8G8B8A8Unorm &&
+                cb_descs[1].first && cb_descs[2].first &&
+                cb_descs[1].second.view_info.format == vk::Format::eR8G8B8A8Snorm &&
+                cb_descs[2].second.view_info.format == vk::Format::eR8G8B8A8Unorm;
+            if (tlou_color_owner.Attachment(image->image_uid, fs ? fs->pgm_hash : 0, decals)) {
+                static std::atomic_uint count{};
+                if (count.fetch_add(1, std::memory_order_relaxed) < 8)
+                    std::fprintf(stderr,"TLOU2 HDR to decal uid=%llu cmaskClear=%u clear=%08x/%08x\n",
+                                 (unsigned long long)image->image_uid, unsigned(is_clear),
+                                 col_buf.clear_word0, col_buf.clear_word1);
+                is_clear = true;
+            }
+        }
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
 
         if (reduced) {

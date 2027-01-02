@@ -73,6 +73,8 @@ test=r"""
 #include <vector>
 #include <cstring>
 #include "video_core/renderer_vulkan/tlou2_transfer.h"
+#include "video_core/renderer_vulkan/tlou2_color_owner.h"
+#include <optional>
 using namespace Vulkan;
 using u64=uint64_t;
 using u32=unsigned;
@@ -131,6 +133,9 @@ struct {
     bool ClearHtileSlice(VAddr a,unsigned n,unsigned x,unsigned y){
         assert(a==4 && n==512 && x==16 && y==8); ++slices; return true;
     }
+    std::optional<u32> CmaskWord(VAddr a) {
+        return a==1 ? std::optional<u32>{0xffffffffu} : std::nullopt;
+    }
     int hits=0;
     bool IsMeta(VAddr a){return a==1||a==2||a==4;}
     bool ClearMeta(VAddr a){if(!IsMeta(a)) return false; ++hits; return true;}
@@ -172,6 +177,15 @@ int main(int argc,char**) {
             ud[4]=0;
             assert(!skip(&p) && texture_cache.forgotten==c+2);
         }
+        p.info.buffers[0]={1};
+        p.info.pgm_hash=0x627393333f83e122ULL;
+        p.info.ud.fill(0);
+        p.info.ud[6]=63;
+        assert(!skip(&p) && texture_cache.hits==0);
+        p.info.ud[6]=64;
+        assert(!skip(&p) && texture_cache.hits==1);
+        p.info.ud[5]=0xffffffffu;
+        assert(!skip(&p) && texture_cache.hits==1);
         p.info.pgm_hash=0x62739333245fd8c5ULL;
         AmdGpu::Buffer pair[]={{128,64,8},{256,64,8}};
         std::memcpy(p.info.ud.data(),pair,sizeof(pair));
