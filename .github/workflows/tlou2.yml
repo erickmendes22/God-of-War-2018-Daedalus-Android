@@ -82,6 +82,14 @@ jobs:
             tlou2-ndk29-
             gow2018-objects-ndk29-v2-
             gow2018-objects-ndk29-v1-
+      - name: Rebuild TLOU2 Turnip from pinned public source
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bison flex m4 glslang-tools ninja-build pkg-config
+          python -m pip install meson mako pyyaml packaging
+          bash tools/android/bionic/turnip-tlou2/build-r63.sh "$RUNNER_TEMP/tlou2-turnip"
+          echo "GOW3_BIONIC_DRIVER_ZIP=$RUNNER_TEMP/tlou2-turnip/output/Turnip-TLOU2-R63.zip" >> "$GITHUB_ENV"
+          echo "GOW3_BIONIC_DRIVER_MANIFEST=$RUNNER_TEMP/tlou2-turnip/output/driver.json" >> "$GITHUB_ENV"
       - name: Build changed renderer or full runtime
         shell: bash -el {0}
         run: |
@@ -96,10 +104,10 @@ jobs:
           bash tools/android/bionic/build_pkg.sh
           bash tools/android/bionic/build_apk.sh --package-only
           cd out/release
-          mv GOW2018-Android-v0.1.0-bionic-arm64.apk TLOU2-R45-arm64.apk
-          sha256sum TLOU2-R45-arm64.apk > TLOU2-R45-arm64.apk.sha256
+          mv GOW2018-Android-v0.1.0-bionic-arm64.apk TLOU2-R63-arm64.apk
+          sha256sum TLOU2-R63-arm64.apk > TLOU2-R63-arm64.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: TLOU2-R45-arm64
-          path: out/release/TLOU2-R45-arm64.apk*
+          name: TLOU2-R63-arm64
+          path: out/release/TLOU2-R63-arm64.apk*
           if-no-files-found: error
