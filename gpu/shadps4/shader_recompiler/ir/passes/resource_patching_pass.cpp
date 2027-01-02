@@ -560,16 +560,24 @@ void PatchImageSharp(const TableMatch& match, const ResourceDiscovery& resource,
         case IR::Opcode::ImageSampleRaw: {
             IR::F32 fmaskx = ir.BitCast<IR::F32>(ir.Imm32(0x76543210));
             IR::F32 fmasky = ir.BitCast<IR::F32>(ir.Imm32(0xfedcba98));
-            inst.ReplaceUsesWith(ir.CompositeConstruct(fmaskx, fmasky));
+            // IMAGE_READ and SAMPLE_RAW have a four-component result. The
+            // unused channels must exist even when a dynamic table happens to
+            // resolve to an FMASK descriptor (Linux reference 3f2e5e6).
+            inst.ReplaceUsesWith(ir.CompositeConstruct(fmaskx, fmasky,
+                                                       ir.Imm32(0.f), ir.Imm32(0.f)));
             return;
         }
         case IR::Opcode::ImageQueryLod:
-            inst.ReplaceUsesWith(ir.Imm32(1));
+            // FMASK is multisampled, not mipmapped. Preserve the vector
+            // result required by the frontend's two component extracts.
+            inst.ReplaceUsesWith(ir.CompositeConstruct(ir.Imm32(0.f), ir.Imm32(0.f),
+                                                       ir.Imm32(0.f), ir.Imm32(0.f)));
             return;
         case IR::Opcode::ImageQueryDimensions: {
-            IR::Value dims = ir.CompositeConstruct(ir.Imm32(static_cast<u32>(image.width)),  // x
-                                                   ir.Imm32(static_cast<u32>(image.height)), // y
-                                                   ir.Imm32(1), ir.Imm32(1)); // depth, mip
+            IR::Value dims = ir.CompositeConstruct(ir.Imm32(u32(image.width) + 1u),
+                                                   ir.Imm32(u32(image.height) + 1u),
+                                                   ir.Imm32(image_res.is_array ? image.NumLayers() : 0u),
+                                                   ir.Imm32(inst.Arg(2).U1() ? 1u : 0u));
             inst.ReplaceUsesWith(dims);
 
             // Track FMask resource to do specialization.
