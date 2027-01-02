@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// R272 keeps the existing shader paths for the Android overlay.
+// R273 keeps the existing shader paths for the Android overlay.
 struct GsrParams267 {
     std::array<float,4> sizes, motionJitter, flags;
 };
@@ -7,6 +7,12 @@ static_assert(sizeof(GsrParams267)==48);
 
 bool TemporalUpscaler::InitGsr267(u32 w,u32 h,u32 ow,u32 oh) {
     if (instance.MaxPushDescriptors()<7) return false;
+    // The projection tile uses 256 invocations and about 10 KiB of
+    // workgroup storage. Keep the existing fallback for smaller devices.
+    const auto limits=instance.GetPhysicalDevice().getProperties().limits;
+    if (limits.maxComputeWorkGroupInvocations<256 ||
+        limits.maxComputeWorkGroupSize[0]<16 || limits.maxComputeWorkGroupSize[1]<16 ||
+        limits.maxComputeSharedMemorySize<11264) return false;
     const auto device=instance.GetDevice();
     const auto fp16=vk::Format::eR16G16B16A16Sfloat;
     const auto need=vk::FormatFeatureFlagBits::eSampledImage|vk::FormatFeatureFlagBits::eStorageImage;
@@ -71,6 +77,6 @@ bool TemporalUpscaler::InitGsr267(u32 w,u32 h,u32 ow,u32 oh) {
         g.view[i]=std::move(view.value);
     }
     gsr267=std::move(state);
-    std::fprintf(stderr,"GOW272 temporal %ux%u -> %ux%u passes=2\n",w,h,ow,oh);
+    std::fprintf(stderr,"GOW273 temporal %ux%u -> %ux%u passes=2\n",w,h,ow,oh);
     return true;
 }

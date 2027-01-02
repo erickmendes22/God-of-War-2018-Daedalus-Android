@@ -1,141 +1,162 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Post-TAA source-domain projection correction. Reconstruct the current
-// observation before mixing motion-compensated residual history.
+// A local, separable right inverse of the observation operator. The history
+// contributes only after its projected source signal has been subtracted.
 #version 450
-layout(local_size_x=8,local_size_y=8) in;
+layout(local_size_x=16,local_size_y=16) in;
 layout(binding=0,rgba16f) uniform writeonly image2D corrected;
 layout(binding=1) uniform sampler2D history;
 layout(binding=2) uniform sampler2D scene;
 layout(binding=3) uniform sampler2D depthBuffer;
 layout(binding=4) uniform sampler2D velocity;
-layout(push_constant,std430) uniform Params {
-    vec4 sizes;
-    vec4 motionJitter;
-    vec4 flags;
-} p;
-shared vec3 tile[144];
-shared vec3 horizontal[96];
-shared float kx[40],ky[40];
-vec4 Weights(float f) {
-    float a=1.-f,f2=f*f,f3=f2*f;
-    return vec4(-.5*f*a*a,1.-2.5*f2+1.5*f3,.5*f+2.*f2-1.5*f3,-.5*f2*a);
+layout(push_constant,std430) uniform Params { vec4 sizes,motionJitter,flags; } p;
+shared vec4 tile[324];
+shared vec4 horizontal[288];
+shared float kx[48],ky[48];
+
+// Cardinal cubic spline weights with the small analytic geometric tails
+// folded into the nearest retained tap. Thus the DC response is exact.
+void Spline(float f,out float w[6]) {
+    const float r=-.26794919243,s=1.73205080757;
+    float g=1.-f,f2=f*f,f3=f2*f;
+    vec4 b=vec4(g*g*g,4.-6.*f2+3.*f3,1.+3.*f+3.*f2-3.*f3,f3)*(1./6.);
+    float l=s*dot(b,vec4(1.,r,r*r,r*r*r));
+    float h=s*dot(b,vec4(r*r*r,r*r,r,1.));
+    w[0]=l*r/(1.-r);w[1]=l;
+    w[2]=s*dot(b,vec4(r,1.,r,r*r));
+    w[3]=s*dot(b,vec4(r*r,r,1.,r));
+    w[4]=h;w[5]=h*r/(1.-r);
 }
-// Derive the actual downprojection of the 4-tap upsampling stencil.
-// Retain the five strongest source taps; fold the small remaining
-// signed contributions into the center, preserving DC at image edges.
-void Kernel(int q,int n,int m,float jitter,out float k[5]) {
+// D followed by linear upsampling U, restricted to the three source points
+// of a local inverse. The actual ratio and viewport offset are used.
+vec3 Observation(int q,int center,int n,int m,float jitter) {
     q=clamp(q,0,n-1);
-    for(int i=0;i<5;++i) k[i]=0.;
     float x=(float(q)+.5-jitter)*float(m)/float(n)-.5;
-    int b=int(floor(x));vec4 w=Weights(fract(x));
-    for(int i=0;i<4;++i) {
-        int j=clamp(b+i-1,0,m-1);
+    int b=int(floor(x));float w[6];Spline(fract(x),w);
+    vec3 a=vec3(0);
+    for(int i=0;i<6;++i) {
+        int j=clamp(b+i-2,0,m-1);
         float u=(float(j)+.5)*float(n)/float(m)+jitter-.5;
-        int a=int(floor(u));vec4 v=Weights(fract(u));
-        for(int l=0;l<4;++l) {
-            int d=clamp(a+l-1,0,n-1)-q;
-            k[abs(d)<=2?d+2:2]+=w[i]*v[l];
-        }
+        int t=int(floor(u));float f=fract(u);
+        int l=clamp(t,0,n-1)-center+1,r=clamp(t+1,0,n-1)-center+1;
+        if(l>=0&&l<3)a[l]+=w[i]*(1.-f);
+        if(r>=0&&r<3)a[r]+=w[i]*f;
     }
+    return a;
 }
-// Compose cubic downprojection with bilinear reprojection. Merge adjacent
-// positive taps, preserving the signed phase response.
-float Pair(float a,float b) {
-    float t=a+b;
-    return abs(t)>1e-6?clamp(b/t,0.,1.):0.;
+vec3 InverseAxis(int q,int n,int m,float jitter) {
+    q=clamp(q,0,n-1);
+    if(q==0||q==n-1) return vec3(0,1,0);
+    // Invert the local three-row system. Re-normalize only the omitted tail.
+    vec3 a=Observation(q-1,q,n,m,jitter);
+    vec3 b=Observation(q,q,n,m,jitter);
+    vec3 c=Observation(q+1,q,n,m,jitter);
+    vec3 row=cross(vec3(a.z,b.z,c.z),vec3(a.x,b.x,c.x));float d=dot(row,vec3(a.y,b.y,c.y));
+    if(abs(d)<.10) return vec3(0,1,0);
+    row/=d;row.y+=1.-dot(row,vec3(1));
+    return row;
 }
-void ProjectAxis(float q,float delta,out vec4 x,out vec4 k) {
-    vec4 w=Weights(fract(q));
-    float f=fract(delta),b=floor(q)+floor(delta);
-    float a=(1.-f)*w.x,c=f*w.x+(1.-f)*w.y;
-    float d=f*w.y+(1.-f)*w.z,e=f*w.z+(1.-f)*w.w,z=f*w.w;
-    // The middle three coefficients can contain a negative endpoint.
-    // Pair the positive neighbours, preserving the full signed stencil.
-    if(c>0.) {
-        x=b+vec4(-1.,Pair(c,d),2.,3.);
-        k=vec4(a,c+d,e,z);
+// Compose the spline downprojection with bilinear reprojection. Merge a
+// positive adjacent pair exactly, retaining both signed outer tails.
+float Pair(float a,float b){float t=a+b;return abs(t)>1e-6?clamp(b/t,0.,1.):0.;}
+void ProjectAxis(float q,float delta,out float x[6],out float k[6]) {
+    float w[6];Spline(fract(q),w);
+    float f=fract(delta),base=floor(q)+floor(delta)-2.;
+    float a[7];a[0]=(1.-f)*w[0];a[6]=f*w[5];
+    for(int i=1;i<6;++i)a[i]=(1.-f)*w[i]+f*w[i-1];
+    x[0]=base;x[1]=base+1.;x[4]=base+5.;x[5]=base+6.;
+    k[0]=a[0];k[1]=a[1];k[4]=a[5];k[5]=a[6];
+    if(a[2]>0.&&(a[4]<=0.||a[2]>=a[4])) {
+        x[2]=base+2.+Pair(a[2],a[3]);x[3]=base+4.;
+        k[2]=a[2]+a[3];k[3]=a[4];
     } else {
-        x=b+vec4(-1.,0.,1.+Pair(d,e),3.);
-        k=vec4(a,c,d+e,z);
+        x[2]=base+2.;x[3]=base+3.+Pair(a[3],a[4]);
+        k[2]=a[2];k[3]=a[3]+a[4];
     }
 }
 vec4 ProjectHistory(vec2 q,vec2 delta) {
-    vec4 x,y,kx,ky;ProjectAxis(q.x,delta.x,x,kx);ProjectAxis(q.y,delta.y,y,ky);
-    vec4 v=vec4(0);
-    // The outer*outer products are small for slow motion; preserve their
-    // DC contribution at the centre. Faster motion uses the full stencil.
-    bool fast=length(delta)>.40;
-    float corner=fast?0.:(kx.x+kx.w)*(ky.x+ky.w);
-    for(int j=0;j<4;++j)for(int i=0;i<4;++i) {
-        if(!fast&&(i==0||i==3)&&(j==0||j==3))continue;
-        float weight=ky[j]*kx[i]+((i==1&&j==1)?corner:0.);
-        v+=weight*textureLod(history,(vec2(x[i],y[j])+.5)/p.sizes.zw,0);
+    float x[6],y[6],ax[6],ay[6];
+    ProjectAxis(q.x,delta.x,x,ax);ProjectAxis(q.y,delta.y,y,ay);
+    // Orient the smaller pair of tails onto the fixed four-tap axis.
+    // This makes the 16-read schedule wave-uniform even when the motion
+    // or phase differs across neighbouring lanes.
+    bool foldX=abs(ax[0])+abs(ax[5]) < abs(ay[0])+abs(ay[5]);
+    float u[4],v[6],au[4],av[6];
+    for(int i=0;i<4;++i) {
+        u[i]=foldX?x[i+1]:y[i+1];
+        au[i]=foldX?ax[i+1]:ay[i+1];
     }
-    return v;
+    au[0]+=foldX?ax[0]:ay[0];
+    au[3]+=foldX?ax[5]:ay[5];
+    for(int i=0;i<6;++i) {
+        v[i]=foldX?y[i]:x[i];av[i]=foldX?ay[i]:ax[i];
+    }
+    vec4 sum=vec4(0);
+    float outsideU=au[0]+au[3],outsideV=av[0]+av[1]+av[4]+av[5];
+    for(int j=0;j<6;++j)for(int i=0;i<4;++i) {
+        if((i==0||i==3)&&(j<2||j>3))continue;
+        float t=au[i]*av[j]+((i==1&&j==2)?outsideU*outsideV:0.);
+        vec2 coord=foldX?vec2(u[i],v[j]):vec2(v[j],u[i]);
+        sum+=t*textureLod(history,(coord+.5)/p.sizes.zw,0);
+    }
+    return sum;
 }
-float Peak(vec3 v){return max(max(v.x,v.y),v.z);}
+float peak(vec3 v){return max(max(v.x,v.y),v.z);}
+vec4 Contribution(ivec2 q) {
+    vec3 a=texelFetch(scene,q,0).rgb;
+    float weight=0.;vec3 projected=a;
+    if(p.flags.x==0.&&p.flags.y<.5) {
+        vec2 mv=texelFetch(velocity,q,0).xy*p.motionJitter.xy;
+        float z=texelFetch(depthBuffer,q,0).r;
+        vec2 uv=(vec2(q)+.5-p.motionJitter.zw)/p.sizes.xy,prev=uv+mv;
+        if(!any(isnan(mv))&&!any(isinf(mv))&&!isnan(z)&&!isinf(z)&&z>=0.&&z<=1.&&
+           all(greaterThan(prev,2./p.sizes.xy))&&all(lessThan(prev,1.-2./p.sizes.xy))) {
+            vec2 delta=mv*p.sizes.zw;
+            vec4 old=ProjectHistory(uv*p.sizes.zw-.5,delta);
+            if(!any(isnan(old))&&!any(isinf(old))) {
+                float speed=length(delta);
+                float depthTrust=1.-smoothstep(.035,.16,abs(old.a-log2(max(z,1e-7))));
+                vec2 phase=abs(delta-round(delta));
+                float peakBudget=mix(1.06,1.10,smoothstep(.20,.34,speed));
+                float budget=mix(.68,peakBudget,smoothstep(.025,.12,phase.x+phase.y));
+                budget=mix(budget,.80,smoothstep(.38,.58,speed));
+
+                budget*=1.-.75*smoothstep(1.2,3.,speed);
+                projected=old.rgb;
+                float threshold=mix(.12,.18,smoothstep(.38,.58,speed));
+                weight=budget*depthTrust*(1.-smoothstep(threshold,threshold+.20,peak(abs(a-projected))));
+            }
+        }
+    }
+    // Subtract the projected history, never clip a valid residual.
+    return vec4(a-weight*projected,weight);
+}
 void main() {
     uint id=gl_LocalInvocationIndex;
-    ivec2 base=ivec2(gl_WorkGroupID.xy)*8,sz=ivec2(p.sizes.xy);
-    for(uint i=id;i<144u;i+=64u) {
-        ivec2 s=base+ivec2(int(i%12u),int(i/12u))-2;
-        tile[i]=texelFetch(scene,clamp(s,ivec2(0),sz-1),0).rgb;
+    ivec2 base=ivec2(gl_WorkGroupID.xy)*16,sz=ivec2(p.sizes.xy);
+    for(uint i=id;i<324u;i+=256u) {
+        ivec2 q=clamp(base+ivec2(int(i%18u),int(i/18u))-1,ivec2(0),sz-1);
+        tile[i]=Contribution(q);
     }
-    if(id<16u) {
-        float k[5];int i=int(id)%8;
-        if(id<8u) {
-            Kernel(base.x+i,sz.x,int(p.sizes.z),p.motionJitter.z,k);
-            for(int j=0;j<5;++j)kx[i*5+j]=k[j];
+    if(id<32u) {
+        int i=int(id)%16;
+        if(id<16u) {
+            vec3 k=InverseAxis(base.x+i,sz.x,int(p.sizes.z),p.motionJitter.z);
+            for(int j=0;j<3;++j)kx[i*3+j]=k[j];
         } else {
-            Kernel(base.y+i,sz.y,int(p.sizes.w),p.motionJitter.w,k);
-            for(int j=0;j<5;++j)ky[i*5+j]=k[j];
+            vec3 k=InverseAxis(base.y+i,sz.y,int(p.sizes.w),p.motionJitter.w);
+            for(int j=0;j<3;++j)ky[i*3+j]=k[j];
         }
     }
     barrier();
-    for(uint i=id;i<96u;i+=64u) {
-        int x=int(i%8u),y=int(i/8u);vec3 c=vec3(0);
-        for(int j=0;j<5;++j)c+=kx[x*5+j]*tile[y*12+x+j];
+    for(uint i=id;i<288u;i+=256u) {
+        int x=int(i%16u),y=int(i/16u);vec4 c=vec4(0);
+        for(int j=0;j<3;++j)c+=kx[x*3+j]*tile[y*18+x+j];
         horizontal[i]=c;
     }
     barrier();
     ivec2 q=ivec2(gl_GlobalInvocationID.xy),l=ivec2(gl_LocalInvocationID.xy);
     if(any(greaterThanEqual(q,sz)))return;
-    vec3 b=vec3(0);
-    for(int j=0;j<5;++j)b+=ky[l.y*5+j]*horizontal[(l.y+j)*8+l.x];
-    vec3 a=tile[(l.y+2)*12+l.x+2];
-    // A phase-dependent inverse, not unconditional unsharp masking.
-    float weight=0.,compensation=.97;
-    vec3 projected=a;
-    if(p.flags.x==0.&&p.flags.y<.5) {
-        vec2 mv=texelFetch(velocity,q,0).xy*p.motionJitter.xy;
-        float z=texelFetch(depthBuffer,q,0).r;
-        vec2 uv=(vec2(q)+.5-p.motionJitter.zw)/p.sizes.xy;
-        vec2 prev=uv+mv;
-        if(!any(isnan(mv))&&!any(isinf(mv))&&!isnan(z)&&!isinf(z)&&z>=0.&&z<=1.&&
-           all(greaterThan(prev,2./p.sizes.xy))&&all(lessThan(prev,1.-2./p.sizes.xy))) {
-            vec4 old=ProjectHistory(uv*p.sizes.zw-.5,mv*p.sizes.zw);
-            if(!any(isnan(old))&&!any(isinf(old))) {
-            float logZ=log2(max(z,1e-7));
-            float depthTrust=1.-smoothstep(.035,.16,abs(old.a-logZ));
-            projected=old.rgb;
-            // Reject disocclusion/cuts, not normal high-frequency motion.
-            vec2 displacement=mv*p.sizes.zw;
-            float speed=length(displacement);
-            vec2 phase=abs(displacement-round(displacement));
-            // A small over-relaxation is confined to useful subpixel
-            // motion, where bilinear reprojection damps unobserved modes.
-            // Never extrapolate a stationary or integer-shifted history.
-            float phaseTrust=smoothstep(.12,.30,max(phase.x,phase.y));
-            float budget=mix(.68,1.06,phaseTrust);
-            float fast=smoothstep(.38,.58,speed);
-            budget=mix(budget,.65,fast)*(1.-.75*smoothstep(1.2,3.,speed));
-            compensation+=.8*fast*(1.-kx[l.x*5+2]*ky[l.y*5+2]);
-            weight=budget*depthTrust*(1.-smoothstep(.18,.35,Peak(abs(a-projected))));
-            }
-        }
-    }
-    float gain=mix(.55,0.,clamp(weight/.90,0.,1.));
-    vec3 v=a+clamp(gain*(a-b),vec3(-.06),vec3(.06));
-    vec3 contribution=(1.-weight)*v+(compensation*weight)*clamp(a-projected,vec3(-.20),vec3(.20));
-    imageStore(corrected,q,vec4(contribution,weight));
+    vec4 b=vec4(0);
+    for(int j=0;j<3;++j)b+=ky[l.y*3+j]*horizontal[(l.y+j)*16+l.x];
+    imageStore(corrected,q,b);
 }

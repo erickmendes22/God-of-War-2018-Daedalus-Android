@@ -49,25 +49,26 @@ if (gsr267) {
         cmd.bindPipeline(vk::PipelineBindPoint::eCompute,*r.pipe[index]);
         cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,*r.layout,0,writes);
         cmd.pushConstants(*r.layout,vk::ShaderStageFlagBits::eCompute,0,sizeof(params),&params);
-        cmd.dispatch((width+7)/8,(height+7)/8,1);
+        const u32 workgroup=index==R::Update?16u:8u;
+        cmd.dispatch((width+workgroup-1)/workgroup,(height+workgroup-1)/workgroup,1);
         memory();
     };
     Gow2018::invalidateCompute110(scheduler);
     const u32 nextHistory=1u-r.history;
-    mark109(129,"GSR2 R272 prefilter");
+    mark109(129,"GSR2 R273 prefilter");
     run(R::Update,*r.view[R::Prefilter],*r.view[r.history],sceneView270,w,h);
-    mark109(130,"GSR2 R272 resolve");
+    mark109(130,"GSR2 R273 resolve");
     run(R::Present,*r.view[nextHistory],*r.view[r.history],*r.view[R::Prefilter],ow,oh);
     r.history=nextHistory;
     r.started=true;
     static thread_local unsigned gaps271{};
     if (colorOnly) ++gaps271;
     if (frame_id<=2 || frame_id%300==0 || capture112 || (colorOnly && gaps271<=3))
-        std::fprintf(stderr,"GOW272 GSR2 mode=%s gaps=%u depth=%d motion=%d ordered=%d seq=%llu\n",
+        std::fprintf(stderr,"GOW273 GSR2 mode=%s gaps=%u depth=%d motion=%d ordered=%d seq=%llu\n",
             colorOnly ? "color" : cold ? "seed" : "adaptive",gaps271,int(d!=nullptr),
             int(m!=nullptr),int(source==flip),(unsigned long long)frame_id);
     if (frame_id<=2||frame_id%300==0||capture112)
-        std::fprintf(stderr,"GOW129 GSR2 %ux%u -> %ux%u jitter=%.4f,%.4f uv=%d reset=%u direct10=%d r272=1\n",
+        std::fprintf(stderr,"GOW129 GSR2 %ux%u -> %ux%u jitter=%.4f,%.4f uv=%d reset=%u direct10=%d r273=1\n",
             w,h,ow,oh,info.jitterOffset.x,info.jitterOffset.y,int(uv),u32(cold),int(packed112));
     return true;
 }
