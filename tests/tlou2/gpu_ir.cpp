@@ -928,8 +928,8 @@ int main(int argc, char**) {
         if (mode==1) {vlow=lo;vhigh=hi;blow=disp;bhigh=ir.Imm32(0u);}
         if (mode==2) vhigh=lane;
         if (mode==3) vlow=ir.IAdd(disp,ir.Imm32(1));
-        if (mode==4) vlow=lane;
-        if (mode==5) vlow=ir.Imm32(0x4000000u);
+        if (mode==4) vlow=ir.IAdd(lane,ir.Imm32(1));
+        if (mode==5) vlow=ir.BitwiseAnd(lane,ir.Imm32(0x7fffffcu));
         if (mode==6) {blow=ir.Imm32(0u);bhigh=ir.Imm32(0u);}
         const auto base=Tlou2::Addr64Base(ir,U32{vlow},U32{vhigh},U32{blow},U32{bhigh},
                                         ir.Imm32(mode==7?2u:4u),4);
@@ -994,7 +994,8 @@ int main(int argc, char**) {
         const auto carry_word=ir.Select(carry,ir.Imm32(1),ir.Imm32(0));
         const auto high=mode==3?hi:U32{ir.IAdd(U32{ir.IAdd(hi,ir.Imm32(0))},U32{carry_word})};
         const auto base=Tlou2::Addr64Base(ir,U32{low},high,
-            ir.Imm32(mode==6?16u:0u),ir.Imm32(0),ir.Imm32(4),4);
+            mode==6?U32{ir.BitwiseAnd(lane,ir.Imm32(63))}:ir.Imm32(0u),
+            ir.Imm32(0),ir.Imm32(4),4);
         const auto read=ir.ReadConst(base,ir.Imm32(3));
         const auto use=ir.IAdd(read,ir.Imm32(1));
 #ifdef TLOU2_BASELINE_R58
@@ -1032,6 +1033,56 @@ int main(int argc, char**) {
     }
 #ifdef TLOU2_BASELINE_R58
     if(active) std::puts("R58 vs R59: carry-correlated address resolves both equivalent compare forms; 5 unsafe forms rejected");
+#endif
+    // A V# base built from user data need not be a literal zero; preserve
+    // both bases and validate their sum on each actual draw snapshot.
+    for(unsigned mode=0;mode<4;++mode) {
+        Common::ObjectPool<Inst> pool(128);Info info{};Block block(pool);Program program(info);
+        program.blocks={&block};program.post_order_blocks={&block};
+        std::array<u32,16> ud{0xfffffff0u,0x12u,0x1000u,0x20000001u,7};
+        info.user_data=ud;info.flattened_ud_buf.assign(ud.begin(),ud.end());
+        IREmitter ir(block);
+        auto lo=ir.GetUserData(ScalarReg::S0),hi=ir.GetUserData(ScalarReg::S1);
+        auto blo=ir.GetUserData(ScalarReg::S2),bhi=ir.GetUserData(ScalarReg::S3);
+        auto lane=ir.GetUserData(ScalarReg::S4);
+        U32 disp{ir.ShiftLeftLogical(ir.BitwiseAnd(lane,ir.Imm32(63)),ir.Imm32(2))};
+        const auto sum=ir.IAdd(lo,disp);
+        const auto carry=ir.Select(ir.ILessThan(U32{sum},lo,false),ir.Imm32(1),ir.Imm32(0));
+        const auto high=ir.IAdd(hi,U32{carry});
+        const auto base=Tlou2::Addr64Base(ir,mode==3?ir.Imm32(0x4000000u):mode?U32{sum}:lo,
+            mode==3?ir.Imm32(0u):mode?U32{high}:hi,
+            mode==2?U32{ir.BitwiseAnd(blo,ir.Imm32(63))}:blo,bhi,ir.Imm32(4),4);
+        auto read=ir.ReadConst(base,ir.Imm32(1));
+        (void)ir.IAdd(read,ir.Imm32(1));
+        auto read2=ir.ReadConst(base,ir.Imm32(3));
+        (void)ir.IAdd(read2,ir.Imm32(1));
+#ifdef TLOU2_BASELINE_R59
+        assert(!RawR59::PlanAddr64Read(*read.Inst(),info));
+#endif
+        assert(Tlou2::LowerRawSrtReads(program)==(active&&mode!=2?2u:0u));
+        if(active&&mode!=2) {
+            assert(info.buffers.size()==1);
+            const auto& desc=info.buffers[0];
+            assert(desc.post_op==SharpFetchPostOp::RawSrtSumPointer);
+            auto sharp=desc.GetSharp(info);
+            assert(sharp.base_address==(mode==3?0x104001000ull:0x1400000ff0ull));
+            assert(sharp.GetSize()==(mode==1?276u:24u));
+            auto& flat=info.flattened_ud_buf;
+            flat[2]=0;flat[3]=0; // zero V# on the next draw
+            assert(desc.GetSharp(info).base_address==(mode==3?0x4000000ull:0x12fffffff0ull));
+            if(mode!=3) {
+                flat[1]=0x10012; // full VGPR high is not a flag word
+                assert(desc.GetSharp(info).base_address==1);
+                flat[1]=0xff;flat[0]=0xfffffff0;flat[2]=0x1000;
+                assert(desc.GetSharp(info).base_address==1); // sum escapes aperture
+                flat[1]=0x12;flat[0]=0xfffffff1;flat[2]=0;
+                assert(desc.GetSharp(info).base_address==1); // misalignment
+            }
+            assert(Tlou2::CountLiveRawSrtReads(program)==0);
+        } else assert(info.buffers.empty());
+    }
+#ifdef TLOU2_BASELINE_R59
+    if(active) std::puts("R59 vs R60: three snapshot base forms resolve six reads; dynamic V# rejected");
 #endif
     // GPU-side raw SRT choices: literal/hybrid addresses, correlated
     // select/PHI, reversed predecessor order, transactional budget, and

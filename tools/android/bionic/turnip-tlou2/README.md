@@ -119,3 +119,42 @@ checkout. It is a backup of that reconstructed source, not an additional
 patch to apply on top of the full replay. The R53 prefetch patch remains
 separate in the recipe. The existing public R45 packaged driver and its
 verification hash remain unchanged until the new driver is built and checked.
+
+## R60 additional exact Bachata driver source comparison
+
+The Bachata APK also bundles Mesa 27.0-devel f2ccbe6bf in Bionic and glibc
+packages, Vulkan 1.4.368. The glibc metadata records upstream main + the
+A825, UBWC and KGSL backend patches. The exact upstream commit is present
+in the public whitebelyash/mesa-unified mirror. The following files were
+retrieved from that commit (not assumed to be the selected runtime driver):
+
+- `src/freedreno/vulkan/tu_shader.cc` blob
+  `a105e39048e38b2ac756af23db1a8e8f2d8f607e`.
+- `src/freedreno/ir3/ir3_nir_lower_tex_prefetch.c` blob
+  `169865e9db68ebdb02c83012da947d849a1ad268`.
+- `src/freedreno/ir3/ir3_nir_opt_preamble.c` blob
+  `53bce135de50ddbc43af7d6583ff103b4931ae47`.
+- `src/freedreno/ir3/ir3_nir.c` blob
+  `6e6f09e7b08d64533aeed66947d17866678bfeb0`.
+
+Gen8 v5 uses the incorrect variable-last-binding equality check; 27.0
+uses the proper inequality (like V41). Both still overwrite the combined
+descriptor validity accumulator and accept numeric FS prefetch indices
+without checking the source proof; 27.0 also rematerializes a preamble
+descriptor when its proof is false. The existing R52/R53 patch set already
+addresses these differences, so no duplicate speculative patch is added.
+The actual 27.0 FS prefetch file was hash-verified, the R53 patch applied
+cleanly, and `tests/tlou2/turnip_prefetch.py` compiled both exact
+eligibility functions: reference safe=1 unsafe=7 rejected_safe=0;
+patched safe=1 unsafe=0 rejected_safe=0. All 64 combinations and indexed
+boundary controls ran. This is a source-level result, not proof of a
+rendered scene or a newly deployed Turnip binary.
+
+Other APK source refs retrieved for comparison: mojo/26.1
+`08e74439b86d87df4b705edc00e47a5ef1e3b637` (tu_shader blob
+`0347db46acdaf1d409dc3dff61f104a96352fd03`) and Vauzi-17/mesa-tu8 gen8
+`9e646d59830fa220fff9a94ef2ed4a6ce418e254` (blob
+`edc0ce1f6fec133d269ca4a826416a5a31b9a362`); the older source layouts
+do not have the modern descriptor-proof helper, so the new logic is not
+treated as a simple patch applicable to those older revisions. The
+manifest remains unchanged.

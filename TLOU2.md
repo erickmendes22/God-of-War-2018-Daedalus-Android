@@ -264,3 +264,27 @@ unsafe forms remain rejected. Prior R56/R57/R58 fixtures and original
 GPU profile, fog, HDR, HTile, layered-light and ARM64 syntax checks pass.
 Arbitrary absolute addresses without a bounded inferred base remain
 unresolved. No additional DMA/SYSMEM settings or APK.
+
+## R60 two-base ADDR64 source checkpoint (not an APK)
+
+When both the V# and VGPR base words are invariant per draw, snapshot all
+four words independently. This also handles a correlated low-word carry
+with a nonzero or draw-varying V# base. Recompute the actual base sum on
+every draw, reject high bits outside the 40-bit aperture, null/misaligned
+addresses and extents outside the aperture. Bind the proven bounded
+displacement through the existing synchronized SSBO path; duplicate reads
+reuse a single binding with the largest needed extent. This does not
+permit arbitrary GPU-varying V# addresses. Shader metadata version 60.
+
+R59 source fails three two-base forms; R60 lowers their six reads. The
+fixture checks change of V# to zero at the next draw, four-gigabyte carry,
+base overflow and alignment rejection, size growth, and rejects a V#
+whose base is not invariant. R58's former low-word offset-limit negative
+case is now expressed as a genuinely varying bounded-but-oversize offset:
+a known invariant base can correctly be bound at its exact summed address
+without allocating the intervening address range.
+
+Original and TLOU2 GPU IR, prior comparative tests, full host suite and
+four affected ARM64 syntax checks passed. No SYSMEM or DMA switch and no
+APK. Arbitrary GPU-derived pointer values and the original historical 82
+shader programs remain outside the verified coverage.

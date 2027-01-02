@@ -231,6 +231,24 @@ struct Addr64Plan {
     IR::Value displacement;
     IR::Value scalar;
 };
+inline std::optional<BufferResource> MakeAddr64SumDescriptor(
+    const std::array<RawSrtWord,4>& words,u32 bytes) {
+    BufferResource desc{};
+    desc.used_types=IR::Type::U32;
+    desc.buffer_type=BufferType::Guest;
+    desc.post_op=SharpFetchPostOp::RawSrtSumPointer;
+    desc.post_op_dw1_mask=bytes;
+    for (unsigned i=0;i<4;++i) {
+        if (words[i].from_flat) {
+            if (words[i].value>=UNKNOWN_LOCATION) return {};
+            desc.sharp_fetch.offsets[i]=u16(words[i].value);
+            desc.sharp_fetch.load_mask|=1u<<i;
+        } else desc.sharp_fetch.immediates[i]=words[i].value;
+    }
+    // Preserve both raw bases; validation happens on each actual snapshot,
+    // not on the compilation-time values of their dynamic words.
+    return desc;
+}
 inline std::optional<Addr64Plan> PlanAddr64Read(const IR::Inst& read,const Info& info) {
     using namespace IR;
     if (read.GetOpcode()!=Opcode::ReadConst || read.Flags<u32>() ||
@@ -290,7 +308,32 @@ inline std::optional<Addr64Plan> PlanAddr64Read(const IR::Inst& read,const Info&
         plan.descriptors[0]=*descriptor;plan.count=1;
         return Addr64Plan{plan,disp,scalar};
     }
-    return {};
+    // Two independently invariant bases can still be addressed correctly
+    // when the V# is not a compile-time zero. Snapshot all four words;
+    // the shader's bounded per-lane displacement remains on the GPU.
+    auto vglo=ResolveRawSrtWord(pair[0]->Arg(0),info);
+    auto vghi=ResolveRawSrtWord(pair[0]->Arg(1),info);
+    Value disp{0u};
+    if (!vglo || !vghi) {
+        const auto carry=SplitAddr64Carry(pair[0]->Arg(0),pair[0]->Arg(1),info);
+        if (!carry) return {};
+        vglo=carry->lo;vghi=carry->hi;disp=carry->displacement;
+    }
+    const auto vlo=ResolveRawSrtWord(pair[1]->Arg(0),info);
+    auto vbhigh=pair[1]->Arg(1);
+    if (const auto* mask=vbhigh.TryInst();mask && mask->GetOpcode()==Opcode::BitwiseAnd32 &&
+        mask->Arg(1).IsImmediate() && mask->Arg(1).U32()==0xffff) vbhigh=mask->Arg(0);
+    const auto vhi=ResolveRawSrtWord(vbhigh,info);
+    if (!vlo || !vhi || !DwordAligned(disp) || !DwordAligned(scalar)) return {};
+    const auto a=BoundScalarTable(disp,max_bytes);
+    const auto b=BoundScalarTable(scalar,max_bytes);
+    if (!a || !b) return {};
+    const u64 bytes=u64(a->last)+b->last+4ull*(read.Arg(1).U32()+1);
+    if (bytes>max_bytes) return {};
+    const auto desc=MakeAddr64SumDescriptor({*vglo,*vghi,*vlo,*vhi},u32(bytes));
+    if (!desc) return {};
+    RawSrtPlan plan{};plan.descriptors[0]=*desc;plan.count=1;
+    return Addr64Plan{plan,disp,scalar};
 }
 
 inline std::optional<BufferResource> RawSrtDescriptor(const IR::Inst& read, const Info& info) {
@@ -299,6 +342,9 @@ inline std::optional<BufferResource> RawSrtDescriptor(const IR::Inst& read, cons
 }
 
 inline bool SameRawSrtPointer(const BufferResource& a,const BufferResource& b) {
+    if (a.post_op==SharpFetchPostOp::RawSrtSumPointer ||
+        b.post_op==SharpFetchPostOp::RawSrtSumPointer)
+        return a.post_op==b.post_op && a.sharp_fetch==b.sharp_fetch;
     return a.post_op==b.post_op && a.post_op_dw1_mask==b.post_op_dw1_mask &&
         a.sharp_fetch.load_mask==b.sharp_fetch.load_mask &&
         a.sharp_fetch.offsets==b.sharp_fetch.offsets &&
@@ -337,6 +383,8 @@ inline u32 LowerRawSrtReads(IR::Program& program) {
                 if (found==buffers.end()) {
                     if (buffers.size()>=NUM_BUFFERS-4) {valid=false;break;}
                     buffers.push_back(desc);
+                } else if (desc.post_op==SharpFetchPostOp::RawSrtSumPointer) {
+                    found->post_op_dw1_mask=std::max(found->post_op_dw1_mask,desc.post_op_dw1_mask);
                 } else {
                     found->sharp_fetch.immediates[2]=std::max(found->sharp_fetch.immediates[2],
                                                           desc.sharp_fetch.immediates[2]);

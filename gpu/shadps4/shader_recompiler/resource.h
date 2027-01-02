@@ -72,6 +72,8 @@ enum class SharpFetchPostOp : u8 {
     ClearAnisoRatioAndThreshold,
     // A scalar-memory pointer, not a native V# descriptor.
     RawSrtPointer,
+    // Two independently snapshotted ADDR64 bases (VGPR absolute/V#).
+    RawSrtSumPointer,
 };
 
 enum class BufferType : u8 {
@@ -102,7 +104,22 @@ struct BufferResource {
         if (!sharp_fetch.Fetch(info.FlatUserData(), &buffer)) {
             return AmdGpu::Buffer::Null();
         }
-        if (post_op == SharpFetchPostOp::RawSrtPointer) {
+        if (post_op == SharpFetchPostOp::RawSrtSumPointer) {
+            std::array<u32,4> raw{};
+            std::memcpy(raw.data(),&buffer,sizeof(raw));
+            // VGPR high is a full 32-bit address word; the V# high uses
+            // only the low 16 bits in ADDR64 (40-bit guest aperture).
+            if ((raw[1]&0xffffff00u) || (raw[3]&0xff00u)) return AmdGpu::Buffer::Null();
+            const u64 va=(u64(raw[1])<<32)|raw[0];
+            const u64 vb=(u64(raw[3]&0xff)<<32)|raw[2];
+            const u64 base=va+vb,bytes=post_op_dw1_mask;
+            if (!base || (base&3) || !bytes || bytes>(64u<<20) ||
+                base>=(1ull<<40) || bytes>(1ull<<40)-base)
+                return AmdGpu::Buffer::Null();
+            buffer={};
+            buffer.base_address=base;
+            buffer.num_records=bytes;
+        } else if (post_op == SharpFetchPostOp::RawSrtPointer) {
             // GCN scalar pointers carry a 48-bit address. V# supports 40 bits;
             // reject rather than truncate an address outside that aperture.
             const auto flat = info.FlatUserData();
